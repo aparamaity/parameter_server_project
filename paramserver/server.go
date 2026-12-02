@@ -56,6 +56,9 @@ type PushRequest struct {
 	// in Packed and Values is empty.
 	Precision Precision
 	Packed    []byte
+	// Part D threshold filter with key caching: bit i set = the i-th key of the
+	// (cached or sent) key list is pushed; Values hold only the kept keys.
+	KeepMask []byte
 }
 type PullRequest struct {
 	Target      Target
@@ -70,6 +73,7 @@ type PullRequest struct {
 // Ack acknowledges a push. Duplicate is true when the server had already
 // applied a push with the same TaskID and therefore did nothing this time.
 type Ack struct {
+	Dropped   int // filled in by a routed client: keys not sent by the threshold filter (Part D)
 	Duplicate bool
 	Retries   int    // filled in by a routed client: rounds retried after NOT_OWNER/UNAVAILABLE
 	Clock     VClock // max clock over the pushed keys after this push (brief 5.2: Ack{clock})
@@ -263,6 +267,21 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 	if err := s.resolveKeys(&req); err != nil {
 		return err
 	}
+	if !req.Target.Dense {
+		// Cache the FULL list under its signature, before any keep-mask selects
+		// a subset: caching the subset would corrupt later pushes.
+		s.cacheKeys(req.Task.Worker, req.KeySig, req.Target.Keys)
+	}
+	if len(req.KeepMask) > 0 { // Part D filter: keep only the masked keys
+		if req.Target.Dense {
+			return errorf(CodeInvalidArgument, "a keep-mask needs a sparse key list")
+		}
+		kept, err := applyMask(req.Target.Keys, req.KeepMask)
+		if err != nil {
+			return err
+		}
+		req.Target.Keys = kept
+	}
 	if req.Precision != PrecisionF64 { // Part D: decode, then validate exactly as before
 		vals, err := unpackValues(req.Packed, req.Precision)
 		if err != nil {
@@ -273,9 +292,6 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 	keys, err := req.Target.expand()
 	if err != nil {
 		return err
-	}
-	if !req.Target.Dense {
-		s.cacheKeys(req.Task.Worker, req.KeySig, keys) // a resent list is cached for next time
 	}
 	for _, v := range req.Values {
 		if math.IsNaN(v) || math.IsInf(v, 0) {

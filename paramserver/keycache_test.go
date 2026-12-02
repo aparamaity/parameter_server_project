@@ -10,6 +10,13 @@ import (
 // random sparse key sets, and returns the final model and bytes sent.
 func runSparse(t *testing.T, opts ConnectOptions, iters int) ([]float64, int64, ClusterStats) {
 	t.Helper()
+	return runSparseZeroBelow(t, opts, iters, 0)
+}
+
+// runSparseZeroBelow is runSparse with gradient entries below zeroBelow set to 0
+// before pushing (the reference for the threshold filter).
+func runSparseZeroBelow(t *testing.T, opts ConnectOptions, iters int, zeroBelow float64) ([]float64, int64, ClusterStats) {
+	t.Helper()
 	lc := cluster(t, 3, 3000, 1)
 	c, err := Connect(lc.ManagerAddr, 1, opts)
 	if err != nil {
@@ -24,6 +31,9 @@ func runSparse(t *testing.T, opts ConnectOptions, iters int) ([]float64, int64, 
 		g := make([]float64, len(keys))
 		for i, k := range keys {
 			ks[i], g[i] = uint64(k), float64(k%7)/3 // not exact in float32, so f32 really rounds
+			if g[i] < zeroBelow {
+				g[i] = 0
+			}
 		}
 		hp := c.Pull(Target{Keys: ks})
 		if _, err := hp.Wait(ctx); err != nil {

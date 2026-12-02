@@ -235,3 +235,34 @@ func TestOracleWithPrecisions(t *testing.T) {
 		t.Logf("%s: oracle max relative error %.3g", tc.precision, e)
 	}
 }
+
+// The filter's cost: training stalls once every remaining error entry is below
+// the threshold, so the final distance stays well above the unfiltered one,
+// and a growing share of keys is filtered.
+func TestFilterStallsNearThreshold(t *testing.T) {
+	base := baseConfig(t)
+	base.Workers.Iterations = 150 // unfiltered: 0.9^150 * ~24.5 ~ 3e-6
+	sb, err := Run(context.Background(), base, startCluster(t, 2, base.Model.NumKeys, 2, 0.1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := baseConfig(t)
+	f.Workers.Iterations = 150
+	f.Optimizations.FilterThreshold = 0.01
+	sf, err := Run(context.Background(), f, startCluster(t, 2, f.Model.NumKeys, 2, 0.1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 300 keys x width 2: once all |w - w*| < 0.01, the distance is at most 0.01*sqrt(600) ~ 0.245.
+	if !(*sf.FinalDistance > 100**sb.FinalDistance && *sf.FinalDistance < 0.25) {
+		t.Fatalf("final distance with filter %g, without %g", *sf.FinalDistance, *sb.FinalDistance)
+	}
+	if sf.FilteredFraction <= 0.1 || sb.FilteredFraction != 0 {
+		t.Fatalf("filtered fraction %g (baseline %g)", sf.FilteredFraction, sb.FilteredFraction)
+	}
+	if sf.WireBytesSent >= sb.WireBytesSent {
+		t.Fatalf("filter sent %d bytes, baseline %d", sf.WireBytesSent, sb.WireBytesSent)
+	}
+	t.Logf("final distance: baseline %.3g, filter %.3g; filtered fraction %.2f; bytes sent %d vs %d",
+		*sb.FinalDistance, *sf.FinalDistance, sf.FilteredFraction, sb.WireBytesSent, sf.WireBytesSent)
+}

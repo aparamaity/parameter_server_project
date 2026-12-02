@@ -182,7 +182,7 @@ All are off by default (the baseline). Enable them per experiment with an
 `optimizations` section in the config, or per client with `ConnectOptions`:
 
 ```json
-"optimizations": { "key_cache": true, "precision": "f32" }
+"optimizations": { "key_cache": true, "precision": "f32", "filter_threshold": 0.001 }
 ```
 
 - Key caching (`key_cache`, `ConnectOptions{KeyCache: true}`): a pull sends each
@@ -202,6 +202,15 @@ All are off by default (the baseline). Enable them per experiment with an
   - `f32`: raw 4-byte floats; each value is rounded (relative error <= 2^-24),
     so the X1 oracle no longer matches to 1e-12 (about 3e-8 in our test).
     Values outside float32's range become infinite and are rejected.
+- Threshold filter (`filter_threshold`, `ConnectOptions{FilterThreshold: x}`): a
+  key whose gradient entries all have |g| < x is not pushed; this equals pushing
+  a zero gradient for it. Sparse parts send only the kept keys (with key caching:
+  the cached list's signature plus a 1-bit-per-key keep-mask); a dense range
+  becomes a sparse list when that is smaller, otherwise dropped entries are sent
+  as 0. A part with nothing left is still sent empty, so sequential barriers and
+  bounded progress keep working. Cost: updates below the threshold are lost, so
+  training stalls near it. `summary.json` reports `filtered_keys` and
+  `filtered_fraction`.
 
 ## API and semantics
 

@@ -155,7 +155,8 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		// Registered workers are awaited by sequential barriers and bounded pulls (C4).
 		precision, _ := paramserver.ParsePrecision(rs.cfg.Optimizations.Precision) // validated in Config.Validate
 		opts := paramserver.ConnectOptions{Register: true, StartIteration: uint64(startIter),
-			KeyCache: rs.cfg.Optimizations.KeyCache, Precision: precision}
+			KeyCache: rs.cfg.Optimizations.KeyCache, Precision: precision,
+			FilterThreshold: rs.cfg.Optimizations.FilterThreshold}
 		if rs.proxies != nil {
 			links := &workerLinks{proxies: map[string]*linkProxy{}}
 			rs.proxies[id] = links

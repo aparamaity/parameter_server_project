@@ -32,6 +32,9 @@ type ConnectOptions struct {
 	KeyCache bool
 	// Precision (Part D): how pushed gradients and pulled values travel.
 	Precision Precision
+	// FilterThreshold (Part D): keys whose gradient entries all have magnitude
+	// below it are not pushed (treated as a zero gradient). 0 disables it.
+	FilterThreshold float64
 }
 
 // router hides where keys live (brief C1): it caches the ownership map, splits
@@ -44,6 +47,7 @@ type router struct {
 	rewrite     func(string) string
 	keyCache    bool
 	precision   Precision
+	threshold   float64
 
 	mu       sync.Mutex
 	m        OwnershipMap
@@ -72,7 +76,7 @@ func Connect(managerAddr string, worker uint32, opts ...ConnectOptions) (*Client
 	}
 	c := &Client{worker: worker}
 	r := &router{managerAddr: managerAddr, worker: worker, seq: &c.seq, rewrite: o.RewriteAddr, conns: map[string]*serverConn{},
-		keyCache: o.KeyCache, precision: o.Precision}
+		keyCache: o.KeyCache, precision: o.Precision, threshold: o.FilterThreshold}
 	deadline := time.Now().Add(o.ReadyTimeout)
 	for {
 		err := r.fetchMap()
@@ -302,12 +306,18 @@ func (r *router) push(req PushRequest) (Ack, error) {
 	var applied atomic.Int32 // parts the server really applied (not duplicates)
 	var clockMu sync.Mutex
 	var clock VClock
+	var dropped atomic.Int64
 	retries, err := r.do(m, parts, m.Width, true, func(p *part) error {
 		var a Ack
 		sub := PushRequest{Target: p.target, Values: p.values, Task: TaskID{Worker: r.worker, Seq: p.seq},
 			Iteration: req.Iteration, Consistency: req.Consistency}
+		if r.threshold > 0 {
+			f := filterPart(p.target, p.values, m.Width, r.threshold, r.keyCache)
+			sub.Target, sub.Values, sub.KeepMask = f.target, f.values, f.mask
+			dropped.Add(int64(f.dropped))
+		}
 		if r.precision != PrecisionF64 {
-			sub.Precision, sub.Packed, sub.Values = r.precision, packValues(p.values, r.precision), nil
+			sub.Precision, sub.Packed, sub.Values = r.precision, packValues(sub.Values, r.precision), nil
 		}
 		if err := r.sendPush(p.addr, sub, &a); err != nil {
 			return err
@@ -320,7 +330,8 @@ func (r *router) push(req PushRequest) (Ack, error) {
 		clockMu.Unlock()
 		return nil
 	})
-	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries, Clock: clock}, err
+	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries, Clock: clock,
+		Dropped: int(dropped.Load())}, err
 }
 
 func (r *router) pull(req PullRequest) (Values, error) {

@@ -30,8 +30,9 @@ type Config struct {
 // OptimizationsConfig selects Part D communication optimisations; all are off
 // by default, which is the baseline.
 type OptimizationsConfig struct {
-	KeyCache  bool   `json:"key_cache"` // send key-list signatures instead of repeated key lists
-	Precision string `json:"precision"` // value encoding: "f64" (default), "f64packed", "f32"
+	KeyCache        bool    `json:"key_cache"`        // send key-list signatures instead of repeated key lists
+	Precision       string  `json:"precision"`        // value encoding: "f64" (default), "f64packed", "f32"
+	FilterThreshold float64 `json:"filter_threshold"` // skip keys whose |gradient| entries are all below this; 0 = off
 }
 
 type ClusterConfig struct {
@@ -171,6 +172,9 @@ func (c *Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("consistency.mode %q must be sequential, bounded or eventual", c.Consistency.Mode)
+	}
+	if c.Optimizations.FilterThreshold < 0 {
+		return fmt.Errorf("optimizations.filter_threshold must be >= 0")
 	}
 	if _, err := paramserver.ParsePrecision(c.Optimizations.Precision); err != nil {
 		return fmt.Errorf("optimizations.precision: %w", err)
