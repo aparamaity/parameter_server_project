@@ -45,7 +45,7 @@ func TestKillWorkerAndAddWorker(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), nil)
+	s, err := Run(context.Background(), cfg, startCluster(t, 1, 300, 2, 0.1), nil)
 	if err != nil {
 		t.Fatalf("a killed worker must not count as a run error: %v", err)
 	}
@@ -82,7 +82,8 @@ func TestDelayLinkAddsLatency(t *testing.T) {
 	cfg.Scenario = []EventConfig{
 		{At: iterAt(10), Action: "delay_link", Args: json.RawMessage(`{"ms": 25, "jitter_ms": 0}`)},
 	}
-	if _, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), nil); err != nil {
+	// 2 servers: every pull spans both, so both per-server proxies must delay.
+	if _, err := Run(context.Background(), cfg, startCluster(t, 2, 300, 2, 0.1), nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range readCSV(t, cfg.Output.Dir, "ops.csv")[1:] {
@@ -110,7 +111,7 @@ func TestKillServerUnsupportedAndUnfiredEvents(t *testing.T) {
 		{At: iterAt(1000), Action: "kill_worker", Target: 0},
 	}
 	ctl := &fakeControl{}
-	if _, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), ctl); err != nil {
+	if _, err := Run(context.Background(), cfg, startCluster(t, 1, 300, 2, 0.1), ctl); err != nil {
 		t.Fatal(err)
 	}
 	if len(ctl.killed) != 1 || ctl.killed[0] != 0 {
@@ -128,7 +129,7 @@ func TestKillServerUnsupportedAndUnfiredEvents(t *testing.T) {
 
 func TestOracleTraceSingleWorker(t *testing.T) {
 	cfg := baseConfig(t)
-	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), nil)
+	s, err := Run(context.Background(), cfg, startCluster(t, 1, 300, 2, 0.1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

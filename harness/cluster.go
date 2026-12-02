@@ -8,70 +8,107 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"dscoursework/paramserver"
 )
 
-// Cluster launches parameter-server nodes as separate OS processes, as the
-// brief's ground rules require ("start, kill and add nodes from scripts").
-// In Part B there is exactly one server; Part C adds a manager and more servers.
+// Cluster launches a manager and parameter servers as separate OS processes, as
+// the brief's ground rules require ("start, kill and add nodes from scripts").
 type Cluster struct {
-	procs []*exec.Cmd
-	addrs []string
-	logs  []*os.File
+	managerAddr string
+	manager     *exec.Cmd
+	servers     map[string]*exec.Cmd // by listen address
+	byID        map[uint32]string    // server id (from the ownership map) -> address
+	logs        []*os.File
 }
 
-// StartCluster starts n server processes from binDir/server, writes each node's
-// log to logDir/server-<i>.log, and waits until every node accepts connections.
-func StartCluster(binDir string, n, width int, rate float64, logDir string) (*Cluster, error) {
+// StartCluster starts a manager and n servers from binDir, writes each node's
+// log into logDir, and waits until the manager has published the ownership map.
+func StartCluster(binDir string, n int, numKeys uint64, width int, rate float64, logDir string) (*Cluster, error) {
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return nil, err
 	}
-	c := &Cluster{}
+	c := &Cluster{servers: map[string]*exec.Cmd{}, byID: map[uint32]string{}}
+	maddr, err := freeAddr()
+	if err != nil {
+		return nil, err
+	}
+	c.managerAddr = maddr
+	c.manager, err = c.start(binDir, "manager", filepath.Join(logDir, "manager.log"), "-addr", maddr,
+		"-servers", strconv.Itoa(n), "-keys", strconv.FormatUint(numKeys, 10),
+		"-width", strconv.Itoa(width), "-rate", strconv.FormatFloat(rate, 'g', -1, 64))
+	if err != nil {
+		return nil, err
+	}
+	if err := waitListening(maddr, 5*time.Second); err != nil {
+		c.Stop()
+		return nil, fmt.Errorf("manager: %w", err)
+	}
 	for i := 0; i < n; i++ {
 		addr, err := freeAddr()
 		if err != nil {
 			c.Stop()
 			return nil, err
 		}
-		log, err := os.Create(filepath.Join(logDir, fmt.Sprintf("server-%d.log", i)))
+		cmd, err := c.start(binDir, "server", filepath.Join(logDir, fmt.Sprintf("server-%d.log", i)),
+			"-addr", addr, "-manager", maddr)
 		if err != nil {
 			c.Stop()
 			return nil, err
 		}
-		cmd := exec.Command(filepath.Join(binDir, "server"), "-addr", addr,
-			"-width", strconv.Itoa(width), "-rate", strconv.FormatFloat(rate, 'g', -1, 64))
-		cmd.Stdout, cmd.Stderr = log, log
-		if err := cmd.Start(); err != nil {
-			log.Close()
-			c.Stop()
-			return nil, fmt.Errorf("start server %d (did you run scripts/build.sh?): %w", i, err)
-		}
-		c.procs, c.addrs, c.logs = append(c.procs, cmd), append(c.addrs, addr), append(c.logs, log)
-		if err := waitListening(addr, 5*time.Second); err != nil {
-			c.Stop()
-			return nil, fmt.Errorf("server %d: %w", i, err)
-		}
+		c.servers[addr] = cmd
+	}
+	// Server ids follow registration order, which may differ from launch order,
+	// so read them from the published map.
+	probe, err := paramserver.Connect(maddr, 1<<31-1, paramserver.ConnectOptions{ReadyTimeout: 15 * time.Second})
+	if err != nil {
+		c.Stop()
+		return nil, fmt.Errorf("cluster did not become ready: %w", err)
+	}
+	m, _ := probe.Map()
+	probe.Close()
+	for _, e := range m.Entries {
+		c.byID[e.Server] = e.Addr
 	}
 	return c, nil
 }
 
-func (c *Cluster) Addr(i int) string { return c.addrs[i] }
-
-// Kill terminates node i abruptly (SIGKILL), as the scenario action kill_server requires.
-func (c *Cluster) Kill(i int) error {
-	if i < 0 || i >= len(c.procs) {
-		return fmt.Errorf("no server %d", i)
+func (c *Cluster) start(binDir, name, logPath string, args ...string) (*exec.Cmd, error) {
+	log, err := os.Create(logPath)
+	if err != nil {
+		return nil, err
 	}
-	return c.procs[i].Process.Kill()
+	c.logs = append(c.logs, log)
+	cmd := exec.Command(filepath.Join(binDir, name), args...)
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start %s (did you run scripts/build.sh?): %w", name, err)
+	}
+	return cmd, nil
 }
 
-// KillServer implements Control for the scenario engine.
-func (c *Cluster) KillServer(i int) error { return c.Kill(i) }
+// ManagerAddr is what clients connect to.
+func (c *Cluster) ManagerAddr() string { return c.managerAddr }
+
+// KillServer terminates server id abruptly (SIGKILL), as the scenario action
+// kill_server requires. It implements Control for the scenario engine.
+func (c *Cluster) KillServer(id int) error {
+	addr, ok := c.byID[uint32(id)]
+	if !ok {
+		return fmt.Errorf("no server %d", id)
+	}
+	return c.servers[addr].Process.Kill()
+}
 
 // Stop kills every node and closes the log files.
 func (c *Cluster) Stop() {
-	for _, p := range c.procs {
+	for _, p := range c.servers {
 		_ = p.Process.Kill()
 		_ = p.Wait()
+	}
+	if c.manager != nil {
+		_ = c.manager.Process.Kill()
+		_ = c.manager.Wait()
 	}
 	for _, l := range c.logs {
 		_ = l.Close()
@@ -79,7 +116,7 @@ func (c *Cluster) Stop() {
 }
 
 // freeAddr asks the OS for an unused local port. Another process could take it
-// before the server binds it; that race is unlikely on a development machine.
+// before the node binds it; that race is unlikely on a development machine.
 func freeAddr() (string, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

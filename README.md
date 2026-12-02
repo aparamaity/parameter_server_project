@@ -93,7 +93,88 @@ Notes on the metrics:
   uses a 1 s window it stays high just after any event, so we measure from the
   first dip below 0.9·θ_pre to the first sample back at or above it. No dip
   gives 0. `null` means throughput never came back before the run ended.
-- Until Part C only `cluster.servers: 1` is supported.
+- The harness always runs a manager plus `cluster.servers` servers;
+  `-servers N` overrides the config (used by `scripts/x2_scaling.sh`).
+
+## Distributed cluster (Part C)
+
+A manager owns the ownership map; servers register with it and serve only the
+key ranges it assigns; routed clients cache the map and talk to servers directly.
+
+```sh
+sh scripts/build.sh
+./bin/manager -addr 127.0.0.1:8999 -servers 2 -keys 1000000 -width 1 -rate 0.1   # terminal 1
+./bin/server  -addr 127.0.0.1:9001 -manager 127.0.0.1:8999                       # terminal 2
+./bin/server  -addr 127.0.0.1:9002 -manager 127.0.0.1:8999                       # terminal 3
+./bin/harness -config configs/x1_single_worker.json -addr 127.0.0.1:8999          # use that cluster
+sh scripts/x2_scaling.sh 3      # X2: the same workload on 1, 2, 4, 8 servers, 3 runs each
+```
+
+- Partitioning: range partitioning with the table held by the manager. The key
+  space `[0, keys)` is split into equal contiguous ranges, one per server; the
+  last range extends to the maximum key, so every key has exactly one owner.
+- Start-up: the manager waits for `-servers` registrations, tells each server its
+  range, and only then publishes map version 1.
+- `paramserver.Connect(managerAddr, workerID)` returns a routed client with the
+  same Push/Pull/Wait API. A request is split by owner (a dense range becomes
+  one sub-range per overlapping server; sparse keys are grouped by server), the
+  parts are sent in parallel, and the replies are merged back into the caller's
+  key order.
+- A server checks ownership under the same lock as the update, so a request
+  rejected with `NOT_OWNER` changed nothing. The client then refreshes its map
+  from the manager and re-routes only the rejected part (up to 12 rounds).
+  `INVALID_ARGUMENT` is never retried.
+- Each sub-request carries its own task id; an unchanged sub-request resent to
+  the same server keeps its id, so a duplicate is suppressed.
+- A server started without `-manager` owns every key (standalone, as in Part A),
+  so `go run ./cmd/server` + `go run ./cmd/example` still work as before.
+
+### Per-range vector clocks (Part C3)
+
+- Each server keeps one vector clock per key range: for every worker, the latest
+  iteration of that worker's pushes applied to the range. A push with
+  `CallOptions{Iteration: t}` splits clock ranges only at its own boundaries;
+  neighbouring ranges whose clocks become equal are merged again.
+- Push acknowledgements and pull replies carry `Clock`: the component-wise
+  maximum over the touched keys (the freshest update from each worker).
+- `client.Stats()` (via `Manager.Stats`) reports the number of logical clocks per
+  server. The harness samples it into `clocks.csv` and writes the final count to
+  `summary.json` (`clock_count`, `clocks_per_server`).
+- The last server owns keys up to the top of the key space, so once the model's
+  keys are touched its untouched tail is one extra (zero) clock.
+
+```sh
+./bin/harness -config configs/c3_clocks_dense_full.json     # range-heavy: count stays at 1 per server
+./bin/harness -config configs/c3_clocks_dense_random.json   # random ranges: grows slowly
+./bin/harness -config configs/c3_clocks_sparse.json         # random single keys: grows towards one per key
+```
+
+### Consistency models (Part C4)
+
+Set per call with `CallOptions{Iteration: t, Consistency: paramserver.Consistency{Mode: ..., Tau: ...}}`
+(the harness takes `consistency.mode` and `consistency.tau` from the config). Workers
+connect with `ConnectOptions{Register: true}` so that servers know whom to wait for;
+`client.Leave()` deregisters.
+
+| Mode | What the servers do | Guarantee |
+|---|---|---|
+| `Sequential` (tau = 0) | Buffer iteration t's pushes; apply their sum once every active worker's push for t has arrived; a pull for t waits until t-1 is applied | Every pull for t sees exactly w(t-1): the X1 oracle holds for any number of workers |
+| `Bounded` (tau) | Apply pushes on arrival; a pull for t waits until every active worker has completed t-tau-1 | Server-reported staleness <= tau |
+| `Eventual` | Apply on arrival; never wait | Every push is eventually applied; no staleness bound |
+
+- Each server keeps a progress clock (per worker: the last iteration fully applied
+  there). A push for iteration t also sends an empty "tick" to servers it does not
+  touch, in sequential and bounded modes, so every server sees every worker's progress.
+- Pull replies carry `Progress` (the least-advanced worker's iteration on the
+  servers that answered); the harness reports staleness as (t-1) - Progress.
+- Membership: workers register with the manager, which tells every server.
+  A killed worker is deregistered by the harness at once (a stand-in for failure
+  detection, which is Part F4), so barriers and bounded pulls do not block forever.
+- Waiting pulls and buffered pushes give up after 2 minutes with `TIMEOUT`.
+
+```sh
+sh scripts/x3_consistency.sh 3   # X3: sequential, bounded tau=1,2,4, eventual; with and without a straggler (configs/x3/)
+```
 
 ## API and semantics
 
@@ -106,12 +187,25 @@ Notes on the metrics:
 - Dense targets use `Target{Dense: true, Begin: 10, End: 13}` (end excluded).
 - Values are flat, key-major float64 vectors. Width is configured on the server.
 - Missing values are zero. Duplicate keys are rejected. Empty requests are valid.
-- The update is `w -= learningRate * gradient`; pushes are serialized with a lock.
+- The update rule defaults to SGD, `w -= learningRate * gradient`; pushes are
+  serialized with a lock. `client.SetUpdater(paramserver.UpdateRule{Name: "sgd_l2",
+  LearningRate: 0.1, Lambda: 0.01})` switches to SGD with an L2 term. Rules are
+  chosen by name; the server never runs client code.
 - Inputs are copied at submission. Returned task results must be treated read-only.
 - A push acknowledgement means applied in memory, not replicated or persisted.
-- Requests use Go net/rpc over TCP. No automatic retries: retrying a push manually
-  can apply it twice. There is no ordering guarantee between concurrent calls;
-  explicitly wait for a push before a dependent pull in this milestone.
+- Requests use Go net/rpc over TCP. Calls in flight have no ordering guarantee
+  between them; express order with dependencies:
+  `c.Pull(t, paramserver.CallOptions{Deps: []paramserver.Waiter{pushTask}})` is
+  not sent until `pushTask` completes. If a dependency failed, the task fails with
+  `DEPENDENCY_FAILED` and is never sent.
+- Every push carries a task id (worker id, sequence number). The server applies
+  each task id at most once and acknowledges a repeat with `Ack{Duplicate: true}`,
+  so retrying a push is safe. `Dial` picks a random worker id; use
+  `DialWorker(addr, id)` to choose one, and never share an id between clients.
+- Errors are `*paramserver.Error` with a `Code`: `INVALID_ARGUMENT` (do not retry),
+  `NOT_OWNER`, `UNAVAILABLE`, `TIMEOUT`, `DEPENDENCY_FAILED`. `paramserver.CodeOf(err)`
+  classifies any error, including context errors (`TIMEOUT`). `task.WaitTimeout(d)`
+  returns a `TIMEOUT` error when `d` passes; the task keeps running.
 - The target size is limited to one million keys per request. This is a local
   trusted-process prototype, not a hardened public network service.
 
@@ -119,14 +213,12 @@ Notes on the metrics:
 
 Implemented: default SGD update, configurable learning rate and vector width,
 key lists/ranges, RPC client/server, asynchronous handles, concurrency protection,
-and initial tests.
+update-rule registration, task dependencies with failure propagation, task ids
+with duplicate suppression, typed errors, the Part B harness, distribution
+(manager, range partitioning, client routing with map refresh), per-range
+vector clocks, and sequential / bounded-delay / eventual consistency.
 
-Not implemented: custom update-rule registration, task dependencies, stable task
-IDs and deduplication, full typed coursework errors, distribution, vector clocks,
-consistency policies, replication, elasticity, or the Part B harness.
-
-Next milestone: task dependencies and failure propagation; operation IDs and
-idempotence; configurable update-rule registration. Agree these interfaces with
-the group before distribution work.
+Not implemented yet: communication optimisations (Part D), elasticity (Part E),
+replication and fault tolerance (Part F).
 
 

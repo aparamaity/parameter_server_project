@@ -1,0 +1,49 @@
+{
+  "experiment": "x3_bounded1_straggler",
+  "seed": 31,
+  "cluster": {
+    "servers": 4,
+    "replication": 0
+  },
+  "consistency": {
+    "mode": "bounded",
+    "tau": 1
+  },
+  "model": {
+    "num_keys": 20000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.05,
+    "target": {
+      "dist": "normal",
+      "mean": 0.0,
+      "std": 1.0
+    }
+  },
+  "workers": {
+    "count": 8,
+    "iterations": 100,
+    "compute_ms": {
+      "dist": "lognormal",
+      "median": 10,
+      "sigma": 0.3
+    },
+    "stragglers": {
+      "fraction": 0.125,
+      "slowdown": 5
+    }
+  },
+  "access": {
+    "mode": "dense",
+    "range_size": 20000
+  },
+  "gradient": {
+    "type": "target_diff",
+    "noise_std": 0.0
+  },
+  "scenario": [],
+  "output": {
+    "dir": "results/x3/x3_bounded1_straggler",
+    "observer_every_ms": 20
+  }
+}

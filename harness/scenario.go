@@ -28,7 +28,7 @@ type countArgs struct {
 // unsupported lists brief 5.6 actions that need parts of the system that do
 // not exist yet. They are recorded in events.csv rather than silently ignored.
 var unsupported = map[string]string{
-	"add_server":    "unsupported: needs multiple servers (Part C) and range transfer (Part E)",
+	"add_server":    "unsupported: needs range transfer to a new server (Part E)",
 	"remove_server": "unsupported: needs graceful hand-over (Part E)",
 	"drop_link":     "unsupported: message loss needs retries and idempotence (Part F)",
 	"partition":     "unsupported: needs failure handling (Part F)",

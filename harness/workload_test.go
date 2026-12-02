@@ -10,6 +10,7 @@ import (
 func sparseConfig() *Config {
 	return &Config{
 		Seed:        42,
+		Cluster:     ClusterConfig{Servers: 1},
 		Consistency: ConsistencyConfig{Mode: "eventual"},
 		Model: ModelConfig{NumKeys: 1000, ValueWidth: 2, LearningRate: 0.1,
 			Target: Dist{Dist: "normal", Std: 1}},

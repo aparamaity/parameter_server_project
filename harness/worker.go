@@ -117,15 +117,23 @@ func (w *worker) run(ctx context.Context) error {
 			}
 		}
 
+		opts := paramserver.CallOptions{Iteration: uint64(t), Consistency: w.cfg.Consistency.Option()}
 		pullStart := time.Now()
-		vals, err := w.client.Pull(target).Wait(ctx)
+		hp := w.client.Pull(target, opts)
+		vals, err := hp.Wait(ctx)
 		w.metrics.Op(OpRecord{TsNs: nowNs(), Worker: w.id, Iteration: t, Op: "pull", NKeys: len(keys),
 			BytesOut: keyPayload(target), BytesIn: 8 * int64(len(keys)) * int64(1+w.cfg.Model.ValueWidth),
 			LatencyMs: msSince(pullStart), Status: status(err)})
 		if err != nil {
 			return err
 		}
+		// Staleness = current iteration minus the iteration of the freshest data
+		// every worker is known to be included in. Prefer the servers' own
+		// progress clock (C4); fall back to the harness's view when absent.
 		staleness := max(0, (t-1)-w.progress.Min())
+		if vals.HasProgress {
+			staleness = max(0, (t-1)-int(vals.Progress))
+		}
 		if w.onPull != nil {
 			w.onPull(t, target, vals.Data)
 		}
@@ -136,7 +144,8 @@ func (w *worker) run(ctx context.Context) error {
 		grad := w.stream.Gradient(t, keys, vals.Data)
 
 		pushStart := time.Now()
-		h := w.client.Push(target, grad)
+		opts.Deps = []paramserver.Waiter{hp} // brief 5.4: push(K, G, iteration=t, deps=[hp])
+		h := w.client.Push(target, grad, opts)
 		pushes[t] = h
 		inflight.Add(1)
 		go func(t int) { // records the push when it is acknowledged, not when someone waits for it
