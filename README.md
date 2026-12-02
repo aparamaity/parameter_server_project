@@ -129,6 +129,26 @@ sh scripts/x2_scaling.sh 3      # X2: the same workload on 1, 2, 4, 8 servers, 3
 - A server started without `-manager` owns every key (standalone, as in Part A),
   so `go run ./cmd/server` + `go run ./cmd/example` still work as before.
 
+### Per-range vector clocks (Part C3)
+
+- Each server keeps one vector clock per key range: for every worker, the latest
+  iteration of that worker's pushes applied to the range. A push with
+  `CallOptions{Iteration: t}` splits clock ranges only at its own boundaries;
+  neighbouring ranges whose clocks become equal are merged again.
+- Push acknowledgements and pull replies carry `Clock`: the component-wise
+  maximum over the touched keys (the freshest update from each worker).
+- `client.Stats()` (via `Manager.Stats`) reports the number of logical clocks per
+  server. The harness samples it into `clocks.csv` and writes the final count to
+  `summary.json` (`clock_count`, `clocks_per_server`).
+- The last server owns keys up to the top of the key space, so once the model's
+  keys are touched its untouched tail is one extra (zero) clock.
+
+```sh
+./bin/harness -config configs/c3_clocks_dense_full.json     # range-heavy: count stays at 1 per server
+./bin/harness -config configs/c3_clocks_dense_random.json   # random ranges: grows slowly
+./bin/harness -config configs/c3_clocks_sparse.json         # random single keys: grows towards one per key
+```
+
 ## API and semantics
 
 - `Dial(address)` connects to a server; `Close()` closes the connection.
@@ -167,11 +187,12 @@ sh scripts/x2_scaling.sh 3      # X2: the same workload on 1, 2, 4, 8 servers, 3
 Implemented: default SGD update, configurable learning rate and vector width,
 key lists/ranges, RPC client/server, asynchronous handles, concurrency protection,
 update-rule registration, task dependencies with failure propagation, task ids
-with duplicate suppression, typed errors, the Part B harness, and distribution
-(manager, range partitioning, client routing with map refresh).
+with duplicate suppression, typed errors, the Part B harness, distribution
+(manager, range partitioning, client routing with map refresh) and per-range
+vector clocks.
 
-Not implemented yet: vector clocks and consistency policies (Part C, in
-progress), communication optimisations (Part D), elasticity (Part E),
-replication and fault tolerance (Part F).
+Not implemented yet: consistency policies (Part C, in progress), communication
+optimisations (Part D), elasticity (Part E), replication and fault tolerance
+(Part F).
 
 

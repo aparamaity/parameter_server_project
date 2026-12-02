@@ -256,6 +256,8 @@ func (r *router) push(req PushRequest) (Ack, error) {
 	}
 	parts := m.split(req.Target, req.Values, m.Width)
 	var applied atomic.Int32 // parts the server really applied (not duplicates)
+	var clockMu sync.Mutex
+	var clock VClock
 	retries, err := r.do(m, parts, m.Width, true, func(p *part) error {
 		var a Ack
 		sub := PushRequest{Target: p.target, Values: p.values, Task: TaskID{Worker: r.worker, Seq: p.seq},
@@ -266,9 +268,12 @@ func (r *router) push(req PushRequest) (Ack, error) {
 		if !a.Duplicate {
 			applied.Add(1)
 		}
+		clockMu.Lock()
+		clock = clock.Max(a.Clock)
+		clockMu.Unlock()
 		return nil
 	})
-	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries}, err
+	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries, Clock: clock}, err
 }
 
 func (r *router) pull(req PullRequest) (Values, error) {
@@ -287,6 +292,7 @@ func (r *router) pull(req PullRequest) (Values, error) {
 		out.Keys = append([]uint64(nil), req.Target.Keys...)
 	}
 	parts := m.split(req.Target, nil, m.Width)
+	var clockMu sync.Mutex
 	out.Retries, err = r.do(m, parts, m.Width, false, func(p *part) error {
 		var v Values
 		sub := PullRequest{Target: p.target, Worker: r.worker, Iteration: req.Iteration, Consistency: req.Consistency}
@@ -297,6 +303,9 @@ func (r *router) pull(req PullRequest) (Values, error) {
 			return errorf(CodeUnknown, "server %s returned %d values of width %d for %d keys", p.addr, len(v.Data), v.Width, p.n)
 		}
 		p.mergeInto(out.Data, v.Data, m.Width) // parts write disjoint slices of out.Data
+		clockMu.Lock()
+		out.Clock = out.Clock.Max(v.Clock)
+		clockMu.Unlock()
 		return nil
 	})
 	if err != nil {
@@ -322,6 +331,20 @@ func (r *router) setUpdater(rule UpdateRule) error {
 		return classify(err)
 	}
 	return nil
+}
+
+func (r *router) stats() (ClusterStats, error) {
+	if err := r.fetchMap(); err != nil { // also (re)connects to the manager
+		return ClusterStats{}, err
+	}
+	r.mu.Lock()
+	mgr := r.mgr
+	r.mu.Unlock()
+	var st ClusterStats
+	if err := mgr.Call("Manager.Stats", struct{}{}, &st); err != nil {
+		return ClusterStats{}, classify(err)
+	}
+	return st, nil
 }
 
 func (r *router) bytes() (sent, received int64) {

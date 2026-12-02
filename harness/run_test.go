@@ -158,4 +158,11 @@ func TestMetricFilesWritten(t *testing.T) {
 	if back.PushesCompleted != 15 || back.FailedOps != 0 || back.WireBytesSent <= 0 || s.Push.P99 < s.Push.P50 {
 		t.Fatalf("unexpected summary: %+v", back)
 	}
+	// Dense full-range pushes on one server: one clock for [0, 300) plus the untouched tail.
+	if back.ClockCount == nil || *back.ClockCount != 2 || len(back.ClocksPerServer) != 1 {
+		t.Fatalf("clock count %v per server %v, want 2 on 1 server", back.ClockCount, back.ClocksPerServer)
+	}
+	if clk := rows("clocks.csv"); len(clk) < 2 || clk[0][2] != "clocks" {
+		t.Fatalf("clocks.csv: %v", clk)
+	}
 }

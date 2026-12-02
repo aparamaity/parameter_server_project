@@ -1,0 +1,48 @@
+{
+  "seed": 21,
+  "cluster": {
+    "servers": 4,
+    "replication": 0
+  },
+  "consistency": {
+    "mode": "eventual"
+  },
+  "model": {
+    "num_keys": 100000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.05,
+    "target": {
+      "dist": "normal",
+      "mean": 0.0,
+      "std": 1.0
+    }
+  },
+  "workers": {
+    "count": 4,
+    "iterations": 200,
+    "compute_ms": {
+      "dist": "lognormal",
+      "median": 5,
+      "sigma": 0.3
+    },
+    "stragglers": {
+      "fraction": 0.0,
+      "slowdown": 1
+    }
+  },
+  "gradient": {
+    "type": "target_diff",
+    "noise_std": 0.0
+  },
+  "scenario": [],
+  "experiment": "c3_clocks_dense_random",
+  "access": {
+    "mode": "dense",
+    "range_size": 10000
+  },
+  "output": {
+    "dir": "results/c3_clocks_dense_random",
+    "observer_every_ms": 100
+  }
+}

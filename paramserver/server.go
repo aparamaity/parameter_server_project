@@ -59,13 +59,15 @@ type PullRequest struct {
 // applied a push with the same TaskID and therefore did nothing this time.
 type Ack struct {
 	Duplicate bool
-	Retries   int // filled in by a routed client: rounds retried after NOT_OWNER/UNAVAILABLE
+	Retries   int    // filled in by a routed client: rounds retried after NOT_OWNER/UNAVAILABLE
+	Clock     VClock // max clock over the pushed keys after this push (brief 5.2: Ack{clock})
 }
 type Values struct {
 	Keys    []uint64
 	Data    []float64
 	Width   int
-	Retries int // filled in by a routed client
+	Retries int    // filled in by a routed client
+	Clock   VClock // max clock over the pulled keys: the freshest update each worker contributed
 }
 
 // Store serializes pushes so concurrent read-modify-write operations cannot
@@ -89,6 +91,7 @@ type Store struct {
 	managed bool               // true once a manager has assigned ranges
 	owned   []Range            // sorted, merged; meaningful only when managed
 	version uint64             // ownership map version of the last assignment
+	clocks  *rangeClocks       // per-range vector clocks (Part C3)
 }
 
 // Assignment is sent by the manager: the ranges this server owns from now on.
@@ -180,7 +183,7 @@ func NewStore(width int, learningRate float64) (*Store, error) {
 		return nil, err
 	}
 	return &Store{weights: make(map[uint64][]float64), width: width, rule: rule, update: update,
-		applied: map[uint32]*seqSet{}}, nil
+		applied: map[uint32]*seqSet{}, clocks: newRangeClocks()}, nil
 }
 
 // SetUpdater replaces the update rule for all later pushes (RPC "ParameterServer.SetUpdater").
@@ -221,6 +224,7 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 		}
 		if set.has(req.Task.Seq) {
 			reply.Duplicate = true // already applied: acknowledge without applying again
+			reply.Clock = s.clocks.maxOver(req.Target, keys)
 			return nil
 		}
 		set.add(req.Task.Seq)
@@ -235,6 +239,38 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 			w[j] = s.update(w[j], req.Values[i*s.width+j])
 		}
 	}
+	// C3: record (worker, iteration) on the pushed keys' clocks. A push splits
+	// clock ranges only at its own boundaries. Pushes without an iteration
+	// number (e.g. the quick-start example) carry no logical time.
+	if req.Iteration > 0 {
+		if req.Target.Dense {
+			s.clocks.update(Range{req.Target.Begin, req.Target.End}, req.Task.Worker, req.Iteration)
+		} else {
+			s.clocks.updateKeys(keys, req.Task.Worker, req.Iteration)
+		}
+	}
+	reply.Clock = s.clocks.maxOver(req.Target, keys)
+	return nil
+}
+
+// ServerStats describes one server's state (RPC "ParameterServer.Stats").
+type ServerStats struct {
+	Version       uint64
+	Owned         []Range
+	Keys          int // keys stored
+	Clocks        int // logical per-range vector clocks over the owned ranges
+	ClockSegments int // physical segments stored (block storage)
+}
+
+func (s *Store) Stats(_ struct{}, reply *ServerStats) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	owned := s.owned
+	if !s.managed {
+		owned = []Range{{0, math.MaxUint64}}
+	}
+	reply.Version, reply.Owned, reply.Keys = s.version, append([]Range(nil), owned...), len(s.weights)
+	reply.Clocks, reply.ClockSegments = s.clocks.count(owned)
 	return nil
 }
 
@@ -274,5 +310,6 @@ func (s *Store) Pull(req PullRequest, reply *Values) error {
 	for i, key := range keys {
 		copy(reply.Data[i*s.width:(i+1)*s.width], s.weights[key])
 	}
+	reply.Clock = s.clocks.maxOver(req.Target, keys)
 	return nil
 }

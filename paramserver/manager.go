@@ -111,6 +111,11 @@ func (m *Manager) assignInitial() {
 
 // callServer makes an RPC to a server, (re)connecting if needed.
 func (m *Manager) callServer(id uint32, method string, args any) error {
+	var ack Ack
+	return m.callServerReply(id, method, args, &ack)
+}
+
+func (m *Manager) callServerReply(id uint32, method string, args, reply any) error {
 	m.mu.Lock()
 	s := &m.servers[id]
 	c, addr := s.rpc, s.Addr
@@ -124,8 +129,7 @@ func (m *Manager) callServer(id uint32, method string, args any) error {
 		m.servers[id].rpc = c
 		m.mu.Unlock()
 	}
-	var ack Ack
-	if err := c.Call(method, args, &ack); err != nil {
+	if err := c.Call(method, args, reply); err != nil {
 		if CodeOf(classify(err)) == CodeUnavailable {
 			m.mu.Lock()
 			m.servers[id].rpc = nil // reconnect next time
@@ -162,6 +166,28 @@ func (m *Manager) SetUpdater(rule UpdateRule, _ *Ack) error {
 		if err := m.callServer(uint32(id), "ParameterServer.SetUpdater", rule); err != nil {
 			return fmt.Errorf("server %d: %w", id, err)
 		}
+	}
+	return nil
+}
+
+// ClusterStats collects every server's statistics (RPC "Manager.Stats").
+type ClusterStats struct {
+	Servers []ServerStats
+	Clocks  int // total logical clocks across servers
+}
+
+func (m *Manager) Stats(_ struct{}, reply *ClusterStats) error {
+	<-m.ready
+	m.mu.Lock()
+	n := len(m.servers)
+	m.mu.Unlock()
+	for id := 0; id < n; id++ {
+		var st ServerStats
+		if err := m.callServerReply(uint32(id), "ParameterServer.Stats", struct{}{}, &st); err != nil {
+			return fmt.Errorf("server %d: %w", id, err)
+		}
+		reply.Servers = append(reply.Servers, st)
+		reply.Clocks += st.Clocks
 	}
 	return nil
 }

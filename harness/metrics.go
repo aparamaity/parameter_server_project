@@ -78,8 +78,17 @@ type RecoveryRecord struct {
 	Note      string   `json:"note,omitempty"`
 }
 
+// ClockRecord is one row of clocks.csv: the cluster's per-range vector clock count.
+type ClockRecord struct {
+	TsNs      int64
+	Iteration int
+	Clocks    int // logical clocks, summed over servers
+	Segments  int // physical segments stored
+}
+
 // Metrics is safe for concurrent use by all workers.
 type Metrics struct {
+	clocks []ClockRecord
 	mu     sync.Mutex
 	ops    []OpRecord
 	iters  []IterRecord
@@ -93,6 +102,12 @@ type Metrics struct {
 type ThroughputPoint struct {
 	TsNs         int64
 	PushesPerSec float64
+}
+
+func (m *Metrics) Clock(r ClockRecord) {
+	m.mu.Lock()
+	m.clocks = append(m.clocks, r)
+	m.mu.Unlock()
 }
 
 func (m *Metrics) Oracle(r OracleRecord) {
@@ -160,6 +175,9 @@ type Summary struct {
 	OracleMaxRelError    *float64         `json:"oracle_max_rel_error,omitempty"` // dense full-range target_diff runs only
 	Recovery             []RecoveryRecord `json:"recovery"`
 	WorkerErrors         []string         `json:"worker_errors"`
+	ClockCount           *int             `json:"clock_count"`       // final logical per-range clocks (null if unavailable)
+	ClockSegments        *int             `json:"clock_segments"`    // final physical segments stored
+	ClocksPerServer      []int            `json:"clocks_per_server"` // final logical clocks per server id
 }
 
 // throughputStep is the sampling interval of theta(t); the window is 1 s (brief 5.7).
@@ -345,8 +363,12 @@ func (m *Metrics) WriteFiles(dir string, s *Summary) error {
 	for _, p := range m.series {
 		thr = append(thr, []string{i64(p.TsNs), f64(p.PushesPerSec)})
 	}
+	clk := [][]string{{"ts_ns", "iteration", "clocks", "clock_segments"}}
+	for _, c := range m.clocks {
+		clk = append(clk, []string{i64(c.TsNs), itoa(c.Iteration), itoa(c.Clocks), itoa(c.Segments)})
+	}
 	files := map[string][][]string{"ops.csv": ops, "iterations.csv": iters, "convergence.csv": conv,
-		"events.csv": events, "throughput.csv": thr}
+		"events.csv": events, "throughput.csv": thr, "clocks.csv": clk}
 	if len(m.oracle) > 0 {
 		orc := [][]string{{"iteration", "measured_dist", "oracle_dist", "rel_error"}}
 		for _, o := range m.oracle {

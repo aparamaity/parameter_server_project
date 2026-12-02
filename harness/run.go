@@ -112,6 +112,16 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 	runErr := errors.Join(rs.errs...)
 	rs.mu.Unlock()
 
+	if st, err := observer.Stats(); err == nil {
+		segs := 0
+		s.ClocksPerServer = make([]int, len(st.Servers))
+		for i, sv := range st.Servers {
+			s.ClocksPerServer[i] = sv.Clocks
+			segs += sv.ClockSegments
+		}
+		s.ClockCount, s.ClockSegments = &st.Clocks, &segs
+		rs.metrics.Clock(ClockRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Clocks: st.Clocks, Segments: segs})
+	}
 	if d, err := Distance(ctx, observer, rs.wl, cfg); err == nil {
 		s.FinalDistance = &d
 		rs.metrics.Conv(ConvRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Dist: d, Source: "final"})
@@ -292,6 +302,13 @@ func (rs *runState) observe(ctx context.Context, observer *paramserver.Client) {
 		case <-tick.C:
 			if d, err := Distance(ctx, observer, rs.wl, rs.cfg); err == nil {
 				rs.metrics.Conv(ConvRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Dist: d, Source: "observer"})
+			}
+			if st, err := observer.Stats(); err == nil {
+				segs := 0
+				for _, sv := range st.Servers {
+					segs += sv.ClockSegments
+				}
+				rs.metrics.Clock(ClockRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Clocks: st.Clocks, Segments: segs})
 			}
 		}
 	}

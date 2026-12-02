@@ -76,6 +76,19 @@ func (c *Client) BytesReceived() int64 {
 	return c.conn.received.Load()
 }
 
+// Stats returns per-server statistics, including per-range vector clock counts.
+// In routed mode it asks the manager; in direct mode, the one server.
+func (c *Client) Stats() (ClusterStats, error) {
+	if c.router != nil {
+		return c.router.stats()
+	}
+	var st ServerStats
+	if err := c.rpc.Call("ParameterServer.Stats", struct{}{}, &st); err != nil {
+		return ClusterStats{}, classify(err)
+	}
+	return ClusterStats{Servers: []ServerStats{st}, Clocks: st.Clocks}, nil
+}
+
 // Map returns the client's cached ownership map (routed mode only).
 func (c *Client) Map() (OwnershipMap, bool) {
 	if c.router == nil {
