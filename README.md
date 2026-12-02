@@ -212,6 +212,10 @@ All are off by default (the baseline). Enable them per experiment with an
   training stalls near it. `summary.json` reports `filtered_keys` and
   `filtered_fraction`.
 
+```sh
+sh scripts/x4_communication.sh 3   # X4: baseline vs each optimisation vs all three (sparse, dense), plus accuracy runs
+```
+
 ## API and semantics
 
 - `Dial(address)` connects to a server; `Close()` closes the connection.
