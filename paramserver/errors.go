@@ -21,10 +21,11 @@ const (
 	CodeTimeout          Code = "TIMEOUT"           // Wait gave up; the task may still complete
 	CodeDependencyFailed Code = "DEPENDENCY_FAILED" // a dependency failed, so this task never ran
 	CodeCancelled        Code = "CANCELLED"         // the caller cancelled its context
+	CodeKeyCacheMiss     Code = "KEY_CACHE_MISS"    // Part D: resend the push with its full key list
 	CodeUnknown          Code = "UNKNOWN"
 )
 
-var knownCodes = []Code{CodeInvalidArgument, CodeNotOwner, CodeUnavailable, CodeTimeout, CodeDependencyFailed}
+var knownCodes = []Code{CodeInvalidArgument, CodeNotOwner, CodeUnavailable, CodeTimeout, CodeDependencyFailed, CodeKeyCacheMiss}
 
 // Error is the typed error returned by tasks. Its text is "CODE: message", the
 // same format the server sends, so it survives a trip through net/rpc, which

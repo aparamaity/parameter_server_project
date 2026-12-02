@@ -150,9 +150,10 @@ func (w *worker) run(ctx context.Context) error {
 		inflight.Add(1)
 		go func(t int) { // records the push when it is acknowledged, not when someone waits for it
 			defer inflight.Done()
-			_, err := h.Wait(ctx)
+			ack, err := h.Wait(ctx)
 			w.metrics.Op(OpRecord{TsNs: nowNs(), Worker: w.id, Iteration: t, Op: "push", NKeys: len(keys),
-				BytesOut: keyPayload(target) + 8*int64(len(grad)), LatencyMs: msSince(pushStart), Status: status(err)})
+				BytesOut: keyPayload(target) + 8*int64(len(grad)), LatencyMs: msSince(pushStart), Status: status(err),
+				Dropped: ack.Dropped})
 			if err == nil {
 				w.progress.Complete(w.id, t)
 				w.metrics.Iter(IterRecord{Worker: w.id, Iteration: t, TStartNs: tStart.UnixNano(),

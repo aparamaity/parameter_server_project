@@ -176,6 +176,46 @@ connect with `ConnectOptions{Register: true}` so that servers know whom to wait 
 sh scripts/x3_consistency.sh 3   # X3: sequential, bounded tau=1,2,4, eventual; with and without a straggler (configs/x3/)
 ```
 
+## Communication optimisations (Part D)
+
+All are off by default (the baseline). Enable them per experiment with an
+`optimizations` section in the config, or per client with `ConnectOptions`:
+
+```json
+"optimizations": { "key_cache": true, "precision": "f32", "filter_threshold": 0.001 }
+```
+
+- Key caching (`key_cache`, `ConnectOptions{KeyCache: true}`): a pull sends each
+  sparse part's keys with a 64-bit signature and asks the server not to echo
+  them back; the following push sends only the signature and key count. The
+  server keeps up to 64 key lists per worker. On a miss it returns
+  `KEY_CACHE_MISS` without applying anything, and the client resends the same
+  task with the full list. `summary.json` reports `key_cache_hits` and
+  `key_cache_misses`. Signatures are 64-bit FNV-1a hashes: a collision would go
+  undetected, with probability about n^2 / 2^64 for n cached lists.
+- Precision (`precision`, `ConnectOptions{Precision: ...}`): how pushed gradients
+  and pulled values travel. Servers always store and update in float64.
+  - `f64` (default): gob `[]float64`. gob writes each float as a
+    variable-length number, so 0.0 costs 1 byte and random values up to 9.
+  - `f64packed`: raw 8-byte floats; bit-exact. Separates gob's encoding cost
+    from precision. It can be *larger* than `f64` when many values are 0.
+  - `f32`: raw 4-byte floats; each value is rounded (relative error <= 2^-24),
+    so the X1 oracle no longer matches to 1e-12 (about 3e-8 in our test).
+    Values outside float32's range become infinite and are rejected.
+- Threshold filter (`filter_threshold`, `ConnectOptions{FilterThreshold: x}`): a
+  key whose gradient entries all have |g| < x is not pushed; this equals pushing
+  a zero gradient for it. Sparse parts send only the kept keys (with key caching:
+  the cached list's signature plus a 1-bit-per-key keep-mask); a dense range
+  becomes a sparse list when that is smaller, otherwise dropped entries are sent
+  as 0. A part with nothing left is still sent empty, so sequential barriers and
+  bounded progress keep working. Cost: updates below the threshold are lost, so
+  training stalls near it. `summary.json` reports `filtered_keys` and
+  `filtered_fraction`.
+
+```sh
+sh scripts/x4_communication.sh 3   # X4: baseline vs each optimisation vs all three (sparse, dense), plus accuracy runs
+```
+
 ## API and semantics
 
 - `Dial(address)` connects to a server; `Close()` closes the connection.

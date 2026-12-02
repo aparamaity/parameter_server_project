@@ -27,6 +27,14 @@ type ConnectOptions struct {
 	Register bool
 	// StartIteration is the first iteration a registered worker takes part in (default 1).
 	StartIteration uint64
+	// KeyCache (Part D): pulls send each sparse part's keys with a signature and
+	// ask the server not to echo them; pushes then send only the signature.
+	KeyCache bool
+	// Precision (Part D): how pushed gradients and pulled values travel.
+	Precision Precision
+	// FilterThreshold (Part D): keys whose gradient entries all have magnitude
+	// below it are not pushed (treated as a zero gradient). 0 disables it.
+	FilterThreshold float64
 }
 
 // router hides where keys live (brief C1): it caches the ownership map, splits
@@ -37,6 +45,9 @@ type router struct {
 	worker      uint32
 	seq         *atomic.Uint64
 	rewrite     func(string) string
+	keyCache    bool
+	precision   Precision
+	threshold   float64
 
 	mu       sync.Mutex
 	m        OwnershipMap
@@ -64,7 +75,8 @@ func Connect(managerAddr string, worker uint32, opts ...ConnectOptions) (*Client
 		o.ReadyTimeout = 10 * time.Second
 	}
 	c := &Client{worker: worker}
-	r := &router{managerAddr: managerAddr, worker: worker, seq: &c.seq, rewrite: o.RewriteAddr, conns: map[string]*serverConn{}}
+	r := &router{managerAddr: managerAddr, worker: worker, seq: &c.seq, rewrite: o.RewriteAddr, conns: map[string]*serverConn{},
+		keyCache: o.KeyCache, precision: o.Precision, threshold: o.FilterThreshold}
 	deadline := time.Now().Add(o.ReadyTimeout)
 	for {
 		err := r.fetchMap()
@@ -294,11 +306,20 @@ func (r *router) push(req PushRequest) (Ack, error) {
 	var applied atomic.Int32 // parts the server really applied (not duplicates)
 	var clockMu sync.Mutex
 	var clock VClock
+	var dropped atomic.Int64
 	retries, err := r.do(m, parts, m.Width, true, func(p *part) error {
 		var a Ack
 		sub := PushRequest{Target: p.target, Values: p.values, Task: TaskID{Worker: r.worker, Seq: p.seq},
 			Iteration: req.Iteration, Consistency: req.Consistency}
-		if err := r.call(p.addr, "ParameterServer.Push", sub, &a); err != nil {
+		if r.threshold > 0 {
+			f := filterPart(p.target, p.values, m.Width, r.threshold, r.keyCache)
+			sub.Target, sub.Values, sub.KeepMask = f.target, f.values, f.mask
+			dropped.Add(int64(f.dropped))
+		}
+		if r.precision != PrecisionF64 {
+			sub.Precision, sub.Packed, sub.Values = r.precision, packValues(sub.Values, r.precision), nil
+		}
+		if err := r.sendPush(p.addr, sub, &a); err != nil {
 			return err
 		}
 		if !a.Duplicate {
@@ -309,7 +330,8 @@ func (r *router) push(req PushRequest) (Ack, error) {
 		clockMu.Unlock()
 		return nil
 	})
-	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries, Clock: clock}, err
+	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries, Clock: clock,
+		Dropped: int(dropped.Load())}, err
 }
 
 func (r *router) pull(req PullRequest) (Values, error) {
@@ -331,9 +353,20 @@ func (r *router) pull(req PullRequest) (Values, error) {
 	var clockMu sync.Mutex
 	out.Retries, err = r.do(m, parts, m.Width, false, func(p *part) error {
 		var v Values
-		sub := PullRequest{Target: p.target, Worker: r.worker, Iteration: req.Iteration, Consistency: req.Consistency}
+		sub := PullRequest{Target: p.target, Worker: r.worker, Iteration: req.Iteration, Consistency: req.Consistency,
+			Precision: r.precision}
+		if r.keyCache && !p.target.Dense && len(p.target.Keys) > 0 {
+			sub.KeySig, sub.NoEcho = keySig(p.target.Keys), true // the client merges by position, not by echoed keys
+		}
 		if err := r.call(p.addr, "ParameterServer.Pull", sub, &v); err != nil {
 			return err
+		}
+		if v.Precision != PrecisionF64 {
+			data, err := unpackValues(v.Packed, v.Precision)
+			if err != nil {
+				return err
+			}
+			v.Data = data
 		}
 		if v.Width != m.Width || len(v.Data) != p.n*m.Width {
 			return errorf(CodeUnknown, "server %s returned %d values of width %d for %d keys", p.addr, len(v.Data), v.Width, p.n)
@@ -351,6 +384,22 @@ func (r *router) pull(req PullRequest) (Values, error) {
 		return Values{}, err
 	}
 	return out, nil
+}
+
+// sendPush sends one push sub-request. With key caching, a sparse push first
+// carries only its key-list signature; on KEY_CACHE_MISS nothing was applied,
+// so the same task (same id) is resent with the full list.
+func (r *router) sendPush(addr string, sub PushRequest, a *Ack) error {
+	keys := sub.Target.Keys
+	if r.keyCache && !sub.Target.Dense && len(keys) > 0 {
+		sub.KeySig, sub.KeyCount, sub.Target.Keys = keySig(keys), uint32(len(keys)), nil
+		err := r.call(addr, "ParameterServer.Push", sub, a)
+		if CodeOf(err) != CodeKeyCacheMiss {
+			return err
+		}
+		sub.Target.Keys = keys // keep KeySig so the server caches the list again
+	}
+	return r.call(addr, "ParameterServer.Push", sub, a)
 }
 
 // addTicks adds an empty part for every server the push does not touch, so

@@ -166,3 +166,103 @@ func TestMetricFilesWritten(t *testing.T) {
 		t.Fatalf("clocks.csv: %v", clk)
 	}
 }
+
+// Exactly-once with key caching on: the final model must still be bit-identical
+// to the offline replay (pushes resolve their keys from the servers' caches).
+func TestFixedGradientsExactlyOnceWithKeyCache(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Consistency = ConsistencyConfig{Mode: "eventual"}
+	cfg.Model.LearningRate = 1.0 / 128
+	cfg.Workers.Count, cfg.Workers.Iterations = 4, 30
+	cfg.Access = AccessConfig{Mode: "sparse", KeysPerIter: 40, ZipfS: 1.2, Scatter: true}
+	cfg.Gradient = GradientConfig{Type: "fixed"}
+	cfg.Optimizations = OptimizationsConfig{KeyCache: true}
+	addr := startCluster(t, 3, cfg.Model.NumKeys, 2, cfg.Model.LearningRate)
+	s, err := Run(context.Background(), cfg, addr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.KeyCacheHits == 0 || s.KeyCacheMisses != 0 {
+		t.Fatalf("key cache hits %d misses %d", s.KeyCacheHits, s.KeyCacheMisses)
+	}
+	width := uint64(cfg.Model.ValueWidth)
+	want := make([]float64, cfg.Model.NumKeys*width)
+	wl := NewWorkload(cfg)
+	for k := 0; k < cfg.Workers.Count; k++ {
+		st := wl.Stream(k)
+		for it := 1; it <= cfg.Workers.Iterations; it++ {
+			for _, key := range st.NextTarget().Keys {
+				for j := uint64(0); j < width; j++ {
+					want[key*width+j] -= cfg.Model.LearningRate * FixedGradient(k, it, key, int(j))
+				}
+			}
+		}
+	}
+	c, err := paramserver.Connect(addr, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got, err := c.Pull(paramserver.Target{Dense: true, End: cfg.Model.NumKeys}).Wait(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range want {
+		if got.Data[i] != want[i] {
+			t.Fatalf("index %d: server %v, offline %v", i, got.Data[i], want[i])
+		}
+	}
+}
+
+// X1 with reduced precision: f64packed must still match the oracle to 1e-12;
+// f32 must not (rounding), but stay close.
+func TestOracleWithPrecisions(t *testing.T) {
+	for _, tc := range []struct {
+		precision string
+		maxErr    float64
+		exact     bool
+	}{{"f64packed", 1e-12, true}, {"f32", 1e-4, false}} {
+		cfg := baseConfig(t)
+		cfg.Optimizations.Precision = tc.precision
+		s, err := Run(context.Background(), cfg, startCluster(t, 2, cfg.Model.NumKeys, 2, 0.1), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := *s.OracleMaxRelError
+		if e > tc.maxErr || (!tc.exact && e < 1e-12) {
+			t.Fatalf("%s: oracle max relative error %g", tc.precision, e)
+		}
+		t.Logf("%s: oracle max relative error %.3g", tc.precision, e)
+	}
+}
+
+// The filter's cost: training stalls once every remaining error entry is below
+// the threshold, so the final distance stays well above the unfiltered one,
+// and a growing share of keys is filtered.
+func TestFilterStallsNearThreshold(t *testing.T) {
+	base := baseConfig(t)
+	base.Workers.Iterations = 150 // unfiltered: 0.9^150 * ~24.5 ~ 3e-6
+	sb, err := Run(context.Background(), base, startCluster(t, 2, base.Model.NumKeys, 2, 0.1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := baseConfig(t)
+	f.Workers.Iterations = 150
+	f.Optimizations.FilterThreshold = 0.01
+	sf, err := Run(context.Background(), f, startCluster(t, 2, f.Model.NumKeys, 2, 0.1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 300 keys x width 2: once all |w - w*| < 0.01, the distance is at most 0.01*sqrt(600) ~ 0.245.
+	if !(*sf.FinalDistance > 100**sb.FinalDistance && *sf.FinalDistance < 0.25) {
+		t.Fatalf("final distance with filter %g, without %g", *sf.FinalDistance, *sb.FinalDistance)
+	}
+	if sf.FilteredFraction <= 0.1 || sb.FilteredFraction != 0 {
+		t.Fatalf("filtered fraction %g (baseline %g)", sf.FilteredFraction, sb.FilteredFraction)
+	}
+	if sf.WireBytesSent >= sb.WireBytesSent {
+		t.Fatalf("filter sent %d bytes, baseline %d", sf.WireBytesSent, sb.WireBytesSent)
+	}
+	t.Logf("final distance: baseline %.3g, filter %.3g; filtered fraction %.2f; bytes sent %d vs %d",
+		*sb.FinalDistance, *sf.FinalDistance, sf.FilteredFraction, sb.WireBytesSent, sf.WireBytesSent)
+}

@@ -1,0 +1,51 @@
+{
+  "experiment": "x4_sparse_baseline",
+  "seed": 41,
+  "cluster": {
+    "servers": 4,
+    "replication": 0
+  },
+  "consistency": {
+    "mode": "eventual"
+  },
+  "model": {
+    "num_keys": 100000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.05,
+    "target": {
+      "dist": "normal",
+      "mean": 0.0,
+      "std": 1.0
+    }
+  },
+  "workers": {
+    "count": 8,
+    "iterations": 100,
+    "compute_ms": {
+      "dist": "lognormal",
+      "median": 2,
+      "sigma": 0.3
+    },
+    "stragglers": {
+      "fraction": 0.0,
+      "slowdown": 1
+    }
+  },
+  "access": {
+    "mode": "sparse",
+    "keys_per_iter": 2000,
+    "zipf_s": 1.1,
+    "scatter": true
+  },
+  "gradient": {
+    "type": "target_diff",
+    "noise_std": 0.0
+  },
+  "scenario": [],
+  "optimizations": {},
+  "output": {
+    "dir": "results/x4/x4_sparse_baseline",
+    "observer_every_ms": 0
+  }
+}

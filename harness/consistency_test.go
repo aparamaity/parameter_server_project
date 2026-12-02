@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 // X1 with m = 4 workers: in sequential mode every worker reads exactly w(t-1),
@@ -77,5 +78,23 @@ func TestSequentialSurvivesKillAndJoin(t *testing.T) {
 		if r[8] != "OK" && r[1] != "1" {
 			t.Fatalf("worker %s op %s failed: %s", r[1], r[3], r[8])
 		}
+	}
+}
+
+// Regression test for a start-up race: workers must all be registered before
+// any of them starts, or the first worker's iteration-1 push completes a
+// sequential barrier without the others. The hook delays each registration so
+// that, with the old code, worker 0 always runs ahead of the others.
+func TestSequentialStartupRegistersEveryoneFirst(t *testing.T) {
+	afterConnect = func(id int) { time.Sleep(30 * time.Millisecond) }
+	defer func() { afterConnect = nil }()
+	cfg := baseConfig(t)
+	cfg.Workers.Count, cfg.Workers.Iterations = 4, 10
+	s, err := Run(context.Background(), cfg, startCluster(t, 2, cfg.Model.NumKeys, 2, 0.1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *s.OracleMaxRelError > 1e-12 {
+		t.Fatalf("oracle max relative error %g: a barrier completed without every worker", *s.OracleMaxRelError)
 	}
 }

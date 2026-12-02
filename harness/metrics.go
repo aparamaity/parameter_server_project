@@ -31,6 +31,7 @@ type OpRecord struct {
 	LatencyMs float64
 	Status    string // OK or the error text
 	Retries   int
+	Dropped   int // push only: keys the threshold filter did not send (Part D); not in ops.csv
 }
 
 // IterRecord is one row of iterations.csv.
@@ -178,6 +179,10 @@ type Summary struct {
 	ClockCount           *int             `json:"clock_count"`       // final logical per-range clocks (null if unavailable)
 	ClockSegments        *int             `json:"clock_segments"`    // final physical segments stored
 	ClocksPerServer      []int            `json:"clocks_per_server"` // final logical clocks per server id
+	KeyCacheHits         int64            `json:"key_cache_hits"`    // Part D: pushes resolved from the servers' key caches
+	KeyCacheMisses       int64            `json:"key_cache_misses"`  // Part D: pushes that had to resend their key list
+	FilteredKeys         int64            `json:"filtered_keys"`     // Part D: pushed keys dropped by the threshold filter
+	FilteredFraction     float64          `json:"filtered_fraction"` // filtered_keys / keys in completed pushes
 }
 
 // throughputStep is the sampling interval of theta(t); the window is 1 s (brief 5.7).
@@ -190,6 +195,7 @@ func (m *Metrics) Summarise(s *Summary, startNs, endNs int64) {
 	defer m.mu.Unlock()
 	var push, pull []float64
 	var pushTimes []int64
+	var pushedKeys int64
 	for _, o := range m.ops {
 		if o.Op == "push" && o.Status == "OK" {
 			pushTimes = append(pushTimes, o.TsNs)
@@ -221,11 +227,16 @@ func (m *Metrics) Summarise(s *Summary, startNs, endNs int64) {
 		s.PayloadBytesIn += o.BytesIn
 		if o.Op == "push" {
 			push = append(push, o.LatencyMs)
+			s.FilteredKeys += int64(o.Dropped)
+			pushedKeys += int64(o.NKeys)
 		} else {
 			pull = append(pull, o.LatencyMs)
 		}
 	}
 	s.Push, s.Pull = percentiles(push), percentiles(pull)
+	if pushedKeys > 0 {
+		s.FilteredFraction = float64(s.FilteredKeys) / float64(pushedKeys)
+	}
 	s.PushesCompleted = len(push)
 	if s.DurationS > 0 {
 		s.ThroughputPushesPerS = float64(len(push)) / s.DurationS

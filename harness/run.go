@@ -120,6 +120,10 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 			segs += sv.ClockSegments
 		}
 		s.ClockCount, s.ClockSegments = &st.Clocks, &segs
+		for _, sv := range st.Servers {
+			s.KeyCacheHits += sv.KeyCacheHits
+			s.KeyCacheMisses += sv.KeyCacheMisses
+		}
 		rs.metrics.Clock(ClockRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Clocks: st.Clocks, Segments: segs})
 	}
 	if d, err := Distance(ctx, observer, rs.wl, cfg); err == nil {
@@ -137,9 +141,20 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 
 // addWorkers starts n new workers. Workers added mid-run join at the current
 // iteration of the slowest worker, rather than starting again from iteration 1.
+//
+// Two phases: every new worker first connects and registers with the manager,
+// and only then do any of them start. Otherwise the first worker could push
+// iteration 1 before the others are registered, and a sequential barrier would
+// complete without them (a start-up race found during the Part D experiments).
 func (rs *runState) addWorkers(n int) ([]int, error) {
 	startIter := rs.progress.Min() + 1
 	var ids []int
+	var starts []func()
+	defer func() { // phase 2: start everyone who registered, even if a later Connect failed
+		for _, start := range starts {
+			start()
+		}
+	}()
 	for i := 0; i < n; i++ {
 		rs.mu.Lock()
 		if rs.ended {
@@ -149,7 +164,10 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		id := rs.nextID
 		rs.nextID++
 		// Registered workers are awaited by sequential barriers and bounded pulls (C4).
-		opts := paramserver.ConnectOptions{Register: true, StartIteration: uint64(startIter)}
+		precision, _ := paramserver.ParsePrecision(rs.cfg.Optimizations.Precision) // validated in Config.Validate
+		opts := paramserver.ConnectOptions{Register: true, StartIteration: uint64(startIter),
+			KeyCache: rs.cfg.Optimizations.KeyCache, Precision: precision,
+			FilterThreshold: rs.cfg.Optimizations.FilterThreshold}
 		if rs.proxies != nil {
 			links := &workerLinks{proxies: map[string]*linkProxy{}}
 			rs.proxies[id] = links
@@ -161,6 +179,9 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		c, err := paramserver.Connect(rs.addr, uint32(id), opts)
 		if err != nil {
 			return ids, fmt.Errorf("worker %d: %w", id, err)
+		}
+		if afterConnect != nil {
+			afterConnect(id)
 		}
 		wctx, cancel := context.WithCancel(rs.ctx)
 		w := &worker{id: id, start: startIter, cfg: rs.cfg, stream: rs.wl.Stream(id), client: c,
@@ -177,18 +198,20 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		rs.active++
 		rs.mu.Unlock()
 
-		go func() {
-			err := w.run(wctx)
-			rs.mu.Lock()
-			defer rs.mu.Unlock()
-			if err != nil && !h.killed {
-				rs.errs = append(rs.errs, fmt.Errorf("worker %d: %w", id, err))
-			}
-			rs.active--
-			if rs.active == 0 {
-				rs.idle.Broadcast()
-			}
-		}()
+		starts = append(starts, func() {
+			go func() {
+				err := w.run(wctx)
+				rs.mu.Lock()
+				defer rs.mu.Unlock()
+				if err != nil && !h.killed {
+					rs.errs = append(rs.errs, fmt.Errorf("worker %d: %w", id, err))
+				}
+				rs.active--
+				if rs.active == 0 {
+					rs.idle.Broadcast()
+				}
+			}()
+		})
 		ids = append(ids, id)
 	}
 	return ids, nil
@@ -239,6 +262,10 @@ func (rs *runState) setDelay(worker int, ms, jitter int64) error {
 	l.set(ms, jitter)
 	return nil
 }
+
+// afterConnect is a test hook, called after each worker connects (nil otherwise).
+// Tests use it to slow registration down and make the start-up race reproducible.
+var afterConnect func(id int)
 
 // observerID is the worker id used by the observer client; it never pushes.
 const observerID = 1<<31 - 2
