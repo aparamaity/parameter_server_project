@@ -178,6 +178,8 @@ type Summary struct {
 	ClockCount           *int             `json:"clock_count"`       // final logical per-range clocks (null if unavailable)
 	ClockSegments        *int             `json:"clock_segments"`    // final physical segments stored
 	ClocksPerServer      []int            `json:"clocks_per_server"` // final logical clocks per server id
+	KeyCacheHits         int64            `json:"key_cache_hits"`    // Part D: pushes resolved from the servers' key caches
+	KeyCacheMisses       int64            `json:"key_cache_misses"`  // Part D: pushes that had to resend their key list
 }
 
 // throughputStep is the sampling interval of theta(t); the window is 1 s (brief 5.7).

@@ -166,3 +166,50 @@ func TestMetricFilesWritten(t *testing.T) {
 		t.Fatalf("clocks.csv: %v", clk)
 	}
 }
+
+// Exactly-once with key caching on: the final model must still be bit-identical
+// to the offline replay (pushes resolve their keys from the servers' caches).
+func TestFixedGradientsExactlyOnceWithKeyCache(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Consistency = ConsistencyConfig{Mode: "eventual"}
+	cfg.Model.LearningRate = 1.0 / 128
+	cfg.Workers.Count, cfg.Workers.Iterations = 4, 30
+	cfg.Access = AccessConfig{Mode: "sparse", KeysPerIter: 40, ZipfS: 1.2, Scatter: true}
+	cfg.Gradient = GradientConfig{Type: "fixed"}
+	cfg.Optimizations = OptimizationsConfig{KeyCache: true}
+	addr := startCluster(t, 3, cfg.Model.NumKeys, 2, cfg.Model.LearningRate)
+	s, err := Run(context.Background(), cfg, addr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.KeyCacheHits == 0 || s.KeyCacheMisses != 0 {
+		t.Fatalf("key cache hits %d misses %d", s.KeyCacheHits, s.KeyCacheMisses)
+	}
+	width := uint64(cfg.Model.ValueWidth)
+	want := make([]float64, cfg.Model.NumKeys*width)
+	wl := NewWorkload(cfg)
+	for k := 0; k < cfg.Workers.Count; k++ {
+		st := wl.Stream(k)
+		for it := 1; it <= cfg.Workers.Iterations; it++ {
+			for _, key := range st.NextTarget().Keys {
+				for j := uint64(0); j < width; j++ {
+					want[key*width+j] -= cfg.Model.LearningRate * FixedGradient(k, it, key, int(j))
+				}
+			}
+		}
+	}
+	c, err := paramserver.Connect(addr, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got, err := c.Pull(paramserver.Target{Dense: true, End: cfg.Model.NumKeys}).Wait(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range want {
+		if got.Data[i] != want[i] {
+			t.Fatalf("index %d: server %v, offline %v", i, got.Data[i], want[i])
+		}
+	}
+}

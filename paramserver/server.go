@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 const maxKeys = 1_000_000
@@ -47,12 +48,18 @@ type PushRequest struct {
 	Task        TaskID // (worker, seq); Seq 0 = not deduplicated
 	Iteration   uint64
 	Consistency Consistency
+	// Part D key caching: when KeySig != 0 and Target.Keys is empty, the server
+	// takes the KeyCount keys from its cache for this worker.
+	KeySig   uint64
+	KeyCount uint32
 }
 type PullRequest struct {
 	Target      Target
 	Worker      uint32
 	Iteration   uint64
 	Consistency Consistency
+	KeySig      uint64 // Part D: cache Target.Keys under this signature for later pushes
+	NoEcho      bool   // Part D: the client already has the keys; do not send them back
 }
 
 // Ack acknowledges a push. Duplicate is true when the server had already
@@ -98,6 +105,45 @@ type Store struct {
 	version uint64             // ownership map version of the last assignment
 	clocks  *rangeClocks       // per-range vector clocks (Part C3)
 	cons    *consState         // progress clock, barriers, membership (Part C4); see consistency.go
+
+	kcMu      sync.Mutex           // guards keyCaches (Part D); taken alone, never with other locks
+	keyCaches map[uint32]*keyCache // per worker
+	kcHits    atomic.Int64
+	kcMisses  atomic.Int64
+}
+
+// resolveKeys replaces a push's signature by the cached key list (Part D).
+// A miss is reported as KEY_CACHE_MISS before anything is applied, so the
+// client can safely resend the same task with the full list.
+func (s *Store) resolveKeys(req *PushRequest) error {
+	if req.KeySig == 0 || req.Target.Dense || len(req.Target.Keys) != 0 || req.KeyCount == 0 {
+		return nil
+	}
+	s.kcMu.Lock()
+	defer s.kcMu.Unlock()
+	keys, ok := s.keyCaches[req.Task.Worker].get(req.KeySig, req.KeyCount)
+	if !ok {
+		s.kcMisses.Add(1)
+		return errorf(CodeKeyCacheMiss, "key list %x (%d keys) not cached for worker %d", req.KeySig, req.KeyCount, req.Task.Worker)
+	}
+	s.kcHits.Add(1)
+	req.Target.Keys = keys
+	return nil
+}
+
+// cacheKeys remembers a key list sent with a signature (Part D).
+func (s *Store) cacheKeys(worker uint32, sig uint64, keys []uint64) {
+	if sig == 0 || len(keys) == 0 {
+		return
+	}
+	s.kcMu.Lock()
+	defer s.kcMu.Unlock()
+	c := s.keyCaches[worker]
+	if c == nil {
+		c = &keyCache{}
+		s.keyCaches[worker] = c
+	}
+	c.put(sig, keys)
 }
 
 // Assignment is sent by the manager: the ranges this server owns from now on.
@@ -189,7 +235,8 @@ func NewStore(width int, learningRate float64) (*Store, error) {
 		return nil, err
 	}
 	return &Store{weights: make(map[uint64][]float64), width: width, rule: rule, update: update,
-		applied: map[uint32]*seqSet{}, clocks: newRangeClocks(), cons: newConsState()}, nil
+		applied: map[uint32]*seqSet{}, clocks: newRangeClocks(), cons: newConsState(),
+		keyCaches: map[uint32]*keyCache{}}, nil
 }
 
 // SetUpdater replaces the update rule for all later pushes (RPC "ParameterServer.SetUpdater").
@@ -205,9 +252,15 @@ func (s *Store) SetUpdater(rule UpdateRule, reply *Ack) error {
 }
 
 func (s *Store) Push(req PushRequest, reply *Ack) error {
+	if err := s.resolveKeys(&req); err != nil {
+		return err
+	}
 	keys, err := req.Target.expand()
 	if err != nil {
 		return err
+	}
+	if !req.Target.Dense {
+		s.cacheKeys(req.Task.Worker, req.KeySig, keys) // a resent list is cached for next time
 	}
 	for _, v := range req.Values {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
@@ -260,11 +313,13 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 
 // ServerStats describes one server's state (RPC "ParameterServer.Stats").
 type ServerStats struct {
-	Version       uint64
-	Owned         []Range
-	Keys          int // keys stored
-	Clocks        int // logical per-range vector clocks over the owned ranges
-	ClockSegments int // physical segments stored (block storage)
+	Version        uint64
+	Owned          []Range
+	Keys           int // keys stored
+	Clocks         int // logical per-range vector clocks over the owned ranges
+	ClockSegments  int // physical segments stored (block storage)
+	KeyCacheHits   int64
+	KeyCacheMisses int64
 }
 
 func (s *Store) Stats(_ struct{}, reply *ServerStats) error {
@@ -276,6 +331,7 @@ func (s *Store) Stats(_ struct{}, reply *ServerStats) error {
 	}
 	reply.Version, reply.Owned, reply.Keys = s.version, append([]Range(nil), owned...), len(s.weights)
 	reply.Clocks, reply.ClockSegments = s.clocks.count(owned)
+	reply.KeyCacheHits, reply.KeyCacheMisses = s.kcHits.Load(), s.kcMisses.Load()
 	return nil
 }
 
@@ -304,6 +360,9 @@ func (s *Store) Pull(req PullRequest, reply *Values) error {
 	if err != nil {
 		return err
 	}
+	if !req.Target.Dense {
+		s.cacheKeys(req.Worker, req.KeySig, keys)
+	}
 	// C4: wait (holding no lock) until the consistency bound for this iteration holds.
 	if req.Iteration > 0 {
 		if err := s.waitForPull(req.Iteration, req.Consistency); err != nil {
@@ -318,7 +377,9 @@ func (s *Store) Pull(req PullRequest, reply *Values) error {
 	if err := s.checkOwned(req.Target, keys); err != nil {
 		return err
 	}
-	reply.Keys = append([]uint64(nil), keys...)
+	if !req.NoEcho {
+		reply.Keys = append([]uint64(nil), keys...)
+	}
 	reply.Width = s.width
 	reply.Data = make([]float64, len(keys)*s.width)
 	for i, key := range keys {

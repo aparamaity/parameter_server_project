@@ -176,6 +176,24 @@ connect with `ConnectOptions{Register: true}` so that servers know whom to wait 
 sh scripts/x3_consistency.sh 3   # X3: sequential, bounded tau=1,2,4, eventual; with and without a straggler (configs/x3/)
 ```
 
+## Communication optimisations (Part D)
+
+All are off by default (the baseline). Enable them per experiment with an
+`optimizations` section in the config, or per client with `ConnectOptions`:
+
+```json
+"optimizations": { "key_cache": true }
+```
+
+- Key caching (`key_cache`, `ConnectOptions{KeyCache: true}`): a pull sends each
+  sparse part's keys with a 64-bit signature and asks the server not to echo
+  them back; the following push sends only the signature and key count. The
+  server keeps up to 64 key lists per worker. On a miss it returns
+  `KEY_CACHE_MISS` without applying anything, and the client resends the same
+  task with the full list. `summary.json` reports `key_cache_hits` and
+  `key_cache_misses`. Signatures are 64-bit FNV-1a hashes: a collision would go
+  undetected, with probability about n^2 / 2^64 for n cached lists.
+
 ## API and semantics
 
 - `Dial(address)` connects to a server; `Close()` closes the connection.

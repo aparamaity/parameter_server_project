@@ -120,6 +120,10 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 			segs += sv.ClockSegments
 		}
 		s.ClockCount, s.ClockSegments = &st.Clocks, &segs
+		for _, sv := range st.Servers {
+			s.KeyCacheHits += sv.KeyCacheHits
+			s.KeyCacheMisses += sv.KeyCacheMisses
+		}
 		rs.metrics.Clock(ClockRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Clocks: st.Clocks, Segments: segs})
 	}
 	if d, err := Distance(ctx, observer, rs.wl, cfg); err == nil {
@@ -149,7 +153,8 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		id := rs.nextID
 		rs.nextID++
 		// Registered workers are awaited by sequential barriers and bounded pulls (C4).
-		opts := paramserver.ConnectOptions{Register: true, StartIteration: uint64(startIter)}
+		opts := paramserver.ConnectOptions{Register: true, StartIteration: uint64(startIter),
+			KeyCache: rs.cfg.Optimizations.KeyCache}
 		if rs.proxies != nil {
 			links := &workerLinks{proxies: map[string]*linkProxy{}}
 			rs.proxies[id] = links

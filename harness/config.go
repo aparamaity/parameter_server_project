@@ -14,16 +14,23 @@ import (
 // (the standard library has no YAML parser). Same file + same seed must
 // reproduce the same key sets, compute times and gradients.
 type Config struct {
-	Experiment  string            `json:"experiment"`
-	Seed        uint64            `json:"seed"`
-	Cluster     ClusterConfig     `json:"cluster"`
-	Consistency ConsistencyConfig `json:"consistency"`
-	Model       ModelConfig       `json:"model"`
-	Workers     WorkersConfig     `json:"workers"`
-	Access      AccessConfig      `json:"access"`
-	Gradient    GradientConfig    `json:"gradient"`
-	Scenario    []EventConfig     `json:"scenario"`
-	Output      OutputConfig      `json:"output"`
+	Experiment    string              `json:"experiment"`
+	Seed          uint64              `json:"seed"`
+	Cluster       ClusterConfig       `json:"cluster"`
+	Consistency   ConsistencyConfig   `json:"consistency"`
+	Model         ModelConfig         `json:"model"`
+	Workers       WorkersConfig       `json:"workers"`
+	Access        AccessConfig        `json:"access"`
+	Gradient      GradientConfig      `json:"gradient"`
+	Scenario      []EventConfig       `json:"scenario"`
+	Output        OutputConfig        `json:"output"`
+	Optimizations OptimizationsConfig `json:"optimizations"`
+}
+
+// OptimizationsConfig selects Part D communication optimisations; all are off
+// by default, which is the baseline.
+type OptimizationsConfig struct {
+	KeyCache bool `json:"key_cache"` // send key-list signatures instead of repeated key lists
 }
 
 type ClusterConfig struct {
