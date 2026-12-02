@@ -1,0 +1,159 @@
+package harness
+
+import (
+	"context"
+	"encoding/csv"
+	"encoding/json"
+	"math"
+	"net"
+	"net/rpc"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"dscoursework/paramserver"
+)
+
+// startServer runs a real TCP parameter server inside the test process.
+func startServer(t *testing.T, width int, rate float64) string {
+	t.Helper()
+	store, err := paramserver.NewStore(width, rate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := rpc.NewServer()
+	if err := srv.RegisterName("ParameterServer", store); err != nil {
+		t.Fatal(err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go srv.Accept(l)
+	return l.Addr().String()
+}
+
+func baseConfig(t *testing.T) *Config {
+	return &Config{
+		Experiment:  "test",
+		Seed:        7,
+		Cluster:     ClusterConfig{Servers: 1},
+		Consistency: ConsistencyConfig{Mode: "sequential"},
+		Model: ModelConfig{NumKeys: 300, ValueWidth: 2, LearningRate: 0.1,
+			Target: Dist{Dist: "normal", Std: 1}},
+		Workers:  WorkersConfig{Count: 1, Iterations: 25, ComputeMs: Dist{Dist: "const", Mean: 0}},
+		Access:   AccessConfig{Mode: "dense", RangeSize: 300},
+		Gradient: GradientConfig{Type: "target_diff"},
+		Output:   OutputConfig{Dir: t.TempDir()},
+	}
+}
+
+// X1 for one worker: every key is updated once per iteration, so the brief's
+// formula ||w(t) - w*|| = |1 - eta*m|^t ||w(0) - w*|| must hold (m = 1).
+func TestSingleWorkerMatchesOracle(t *testing.T) {
+	cfg := baseConfig(t)
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := math.Pow(1-0.1, 25) * s.InitialDistance
+	if rel := math.Abs(s.FinalDistance-want) / want; rel > 1e-12 {
+		t.Fatalf("final distance %.15g, oracle %.15g (relative error %.2g)", s.FinalDistance, want, rel)
+	}
+}
+
+// Fixed gradients with a power-of-two learning rate make every partial sum exact,
+// so the final model must be bit-identical to an offline replay, whatever order
+// 4 concurrent workers' pushes arrive in. A lost or duplicated push would show.
+func TestFixedGradientsExactlyOnce(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Consistency = ConsistencyConfig{Mode: "eventual"}
+	cfg.Model.LearningRate = 1.0 / 128
+	cfg.Workers.Count, cfg.Workers.Iterations = 4, 30
+	cfg.Access = AccessConfig{Mode: "sparse", KeysPerIter: 40, ZipfS: 1.2, Scatter: true}
+	cfg.Gradient = GradientConfig{Type: "fixed"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	addr := startServer(t, 2, cfg.Model.LearningRate)
+	if _, err := Run(context.Background(), cfg, addr); err != nil {
+		t.Fatal(err)
+	}
+
+	// Offline replay of exactly the same key sets.
+	width := uint64(cfg.Model.ValueWidth)
+	want := make([]float64, cfg.Model.NumKeys*width)
+	wl := NewWorkload(cfg)
+	for k := 0; k < cfg.Workers.Count; k++ {
+		s := wl.Stream(k)
+		for it := 1; it <= cfg.Workers.Iterations; it++ {
+			for _, key := range s.NextTarget().Keys {
+				for j := uint64(0); j < width; j++ {
+					want[key*width+j] -= cfg.Model.LearningRate * FixedGradient(k, it, key, int(j))
+				}
+			}
+		}
+	}
+	c, err := paramserver.Dial(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got, err := c.Pull(paramserver.Target{Dense: true, End: cfg.Model.NumKeys}).Wait(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range want {
+		if got.Data[i] != want[i] {
+			t.Fatalf("index %d: server %v, offline %v", i, got.Data[i], want[i])
+		}
+	}
+}
+
+func TestMetricFilesWritten(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Workers.Count, cfg.Workers.Iterations = 3, 5
+	cfg.Output.ObserverEveryMs = 1
+	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := func(name string) [][]string {
+		f, err := os.Open(filepath.Join(cfg.Output.Dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		r, err := csv.NewReader(f).ReadAll()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	ops := rows("ops.csv")
+	if len(ops) != 1+2*3*5 || ops[0][0] != "ts_ns" || ops[0][9] != "retries" {
+		t.Fatalf("ops.csv: %d rows, header %v", len(ops), ops[0])
+	}
+	if it := rows("iterations.csv"); len(it) != 1+3*5 || it[0][4] != "staleness" {
+		t.Fatalf("iterations.csv: %d rows, header %v", len(it), it[0])
+	}
+	if conv := rows("convergence.csv"); len(conv) < 2 || conv[len(conv)-1][3] != "final" {
+		t.Fatalf("convergence.csv has no final row: %v", conv)
+	}
+	rows("events.csv")
+	raw, err := os.ReadFile(filepath.Join(cfg.Output.Dir, "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Summary
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.PushesCompleted != 15 || back.FailedOps != 0 || back.WireBytesSent <= 0 || s.Push.P99 < s.Push.P50 {
+		t.Fatalf("unexpected summary: %+v", back)
+	}
+}

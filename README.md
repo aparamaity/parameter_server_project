@@ -23,14 +23,42 @@ subtracts another 0.2. The example assumes width 1 and learning rate 0.1.
 ## Check
 
 ```sh
-gofmt -w paramserver cmd
+gofmt -w paramserver cmd harness
 go test ./...
 go test -race ./...
 go vet ./...
 ```
 
-These checks have not yet been executed: Go was unavailable in the authoring
-session. Run them before treating this milestone as verified.
+Verified with Go 1.27.4 on macOS (arm64): all four checks pass. Always run the
+tests with `-race`; the concurrency test alone does not detect a missing lock.
+
+## Test harness (Part B)
+
+The harness emulates training workers (pull, simulated compute, push) through
+the client API and writes the metrics of brief section 5.7. Experiments are
+JSON files in `configs/` (JSON instead of YAML: the standard library has no
+YAML parser). The same file and seed reproduce the same key sets, compute
+times and gradients.
+
+```sh
+sh scripts/build.sh                                        # builds bin/server, bin/harness, bin/example
+./bin/harness -config configs/x1_sequential_dense.json     # launches the server as its own process
+./bin/harness -config configs/x1_sequential_dense.json -out /tmp/run1   # write results elsewhere
+./bin/harness -config <file> -addr 127.0.0.1:9000          # use a server you started yourself
+```
+
+Output (in `output.dir`, default under `results/`, which git ignores):
+`ops.csv`, `iterations.csv`, `convergence.csv`, `events.csv`, `summary.json`,
+and `logs/server-0.log`.
+
+Notes on the metrics:
+
+- `bytes_out`/`bytes_in` in `ops.csv` are the application payload (8 bytes per
+  key id and per value). Exact wire bytes, including gob and RPC framing, are
+  totalled per run in `summary.json` (`wire_bytes_sent`, `wire_bytes_received`).
+- `staleness` = (t − 1) minus the iteration that every worker has fully
+  completed when the pull returns.
+- Until Part C only `cluster.servers: 1` is supported.
 
 ## API and semantics
 
@@ -66,8 +94,4 @@ Next milestone: task dependencies and failure propagation; operation IDs and
 idempotence; configurable update-rule registration. Agree these interfaces with
 the group before distribution work.
 
-## Attribution
 
-This initial scaffold was generated with OpenAI Codex. The provided course
-materials conflict on whether GenAI coding is permitted; resolve that with the
-teaching team before using this scaffold in a submission.

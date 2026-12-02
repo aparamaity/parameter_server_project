@@ -4,20 +4,59 @@ import (
 	"context"
 	"net"
 	"net/rpc"
+	"sync/atomic"
 	"time"
 )
 
-type Client struct{ rpc *rpc.Client }
+type Client struct {
+	rpc  *rpc.Client
+	conn *countingConn // nil when the client was built around another transport (tests)
+}
 
 func Dial(address string) (*Client, error) {
 	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{rpc: rpc.NewClient(conn)}, nil
+	cc := &countingConn{Conn: conn}
+	return &Client{rpc: rpc.NewClient(cc), conn: cc}, nil
 }
 
 func (c *Client) Close() error { return c.rpc.Close() }
+
+// BytesSent and BytesReceived count every byte this client has written to and
+// read from its TCP connection, including gob encoding and RPC headers.
+func (c *Client) BytesSent() int64 {
+	if c.conn == nil {
+		return 0
+	}
+	return c.conn.sent.Load()
+}
+
+func (c *Client) BytesReceived() int64 {
+	if c.conn == nil {
+		return 0
+	}
+	return c.conn.received.Load()
+}
+
+// countingConn wraps a connection and counts bytes in each direction.
+type countingConn struct {
+	net.Conn
+	sent, received atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.received.Add(int64(n))
+	return n, err
+}
+
+func (c *countingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.sent.Add(int64(n))
+	return n, err
+}
 
 // Task is a reusable completion handle. A Wait timeout does not cancel the RPC.
 // Values returned by Wait must be treated as read-only.
