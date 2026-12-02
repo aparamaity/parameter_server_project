@@ -106,12 +106,25 @@ Notes on the metrics:
 - Dense targets use `Target{Dense: true, Begin: 10, End: 13}` (end excluded).
 - Values are flat, key-major float64 vectors. Width is configured on the server.
 - Missing values are zero. Duplicate keys are rejected. Empty requests are valid.
-- The update is `w -= learningRate * gradient`; pushes are serialized with a lock.
+- The update rule defaults to SGD, `w -= learningRate * gradient`; pushes are
+  serialized with a lock. `client.SetUpdater(paramserver.UpdateRule{Name: "sgd_l2",
+  LearningRate: 0.1, Lambda: 0.01})` switches to SGD with an L2 term. Rules are
+  chosen by name; the server never runs client code.
 - Inputs are copied at submission. Returned task results must be treated read-only.
 - A push acknowledgement means applied in memory, not replicated or persisted.
-- Requests use Go net/rpc over TCP. No automatic retries: retrying a push manually
-  can apply it twice. There is no ordering guarantee between concurrent calls;
-  explicitly wait for a push before a dependent pull in this milestone.
+- Requests use Go net/rpc over TCP. Calls in flight have no ordering guarantee
+  between them; express order with dependencies:
+  `c.Pull(t, paramserver.CallOptions{Deps: []paramserver.Waiter{pushTask}})` is
+  not sent until `pushTask` completes. If a dependency failed, the task fails with
+  `DEPENDENCY_FAILED` and is never sent.
+- Every push carries a task id (worker id, sequence number). The server applies
+  each task id at most once and acknowledges a repeat with `Ack{Duplicate: true}`,
+  so retrying a push is safe. `Dial` picks a random worker id; use
+  `DialWorker(addr, id)` to choose one, and never share an id between clients.
+- Errors are `*paramserver.Error` with a `Code`: `INVALID_ARGUMENT` (do not retry),
+  `NOT_OWNER`, `UNAVAILABLE`, `TIMEOUT`, `DEPENDENCY_FAILED`. `paramserver.CodeOf(err)`
+  classifies any error, including context errors (`TIMEOUT`). `task.WaitTimeout(d)`
+  returns a `TIMEOUT` error when `d` passes; the task keeps running.
 - The target size is limited to one million keys per request. This is a local
   trusted-process prototype, not a hardened public network service.
 
@@ -119,14 +132,11 @@ Notes on the metrics:
 
 Implemented: default SGD update, configurable learning rate and vector width,
 key lists/ranges, RPC client/server, asynchronous handles, concurrency protection,
-and initial tests.
+update-rule registration, task dependencies with failure propagation, task ids
+with duplicate suppression, typed errors, and the Part B harness.
 
-Not implemented: custom update-rule registration, task dependencies, stable task
-IDs and deduplication, full typed coursework errors, distribution, vector clocks,
-consistency policies, replication, elasticity, or the Part B harness.
-
-Next milestone: task dependencies and failure propagation; operation IDs and
-idempotence; configurable update-rule registration. Agree these interfaces with
-the group before distribution work.
+Not implemented yet: distribution (manager, partitioning, routing), vector clocks,
+consistency policies (Part C, in progress), communication optimisations (Part D),
+elasticity (Part E), replication and fault tolerance (Part F).
 
 

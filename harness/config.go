@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+
+	"dscoursework/paramserver"
 )
 
 // Config mirrors the experiment file of brief section 5.3, written as JSON
@@ -164,6 +166,18 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// Option converts the config to the client library's consistency option.
+func (c ConsistencyConfig) Option() paramserver.Consistency {
+	switch c.Mode {
+	case "sequential":
+		return paramserver.Consistency{Mode: paramserver.Sequential}
+	case "bounded":
+		return paramserver.Consistency{Mode: paramserver.Bounded, Tau: uint32(c.Tau)}
+	default:
+		return paramserver.Consistency{Mode: paramserver.Eventual}
+	}
 }
 
 // TauValue returns the delay bound: 0 for sequential, -1 meaning "infinite" for eventual.

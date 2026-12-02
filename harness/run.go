@@ -99,6 +99,7 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 		Workers: cfg.Workers.Count, Iterations: cfg.Workers.Iterations,
 		Consistency: cfg.Consistency.Mode, Tau: cfg.Consistency.TauValue(),
 		DurationS: duration.Seconds(), InitialDistance: norm(rs.wl.Target),
+		WorkerErrors: []string{}, // always a list in summary.json, never null
 	}
 	rs.mu.Lock()
 	for _, c := range rs.clients {
@@ -149,7 +150,7 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		}
 		rs.mu.Unlock()
 
-		c, err := paramserver.Dial(addr)
+		c, err := paramserver.DialWorker(addr, uint32(id)) // fixed id: task ids never collide between workers
 		if err != nil {
 			return ids, fmt.Errorf("worker %d: %w", id, err)
 		}
