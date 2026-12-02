@@ -1,0 +1,23 @@
+{
+  "experiment": "x1_sequential_dense",
+  "seed": 42,
+  "cluster": { "servers": 1, "replication": 0 },
+  "consistency": { "mode": "sequential", "tau": 0 },
+  "model": {
+    "num_keys": 10000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.1,
+    "target": { "dist": "normal", "mean": 0.0, "std": 1.0 }
+  },
+  "workers": {
+    "count": 4,
+    "iterations": 30,
+    "compute_ms": { "dist": "lognormal", "median": 5, "sigma": 0.4 },
+    "stragglers": { "fraction": 0.0, "slowdown": 1 }
+  },
+  "access": { "mode": "dense", "range_size": 10000 },
+  "gradient": { "type": "target_diff", "noise_std": 0.0 },
+  "scenario": [],
+  "output": { "dir": "results/x1_sequential_dense", "observer_every_ms": 50 }
+}

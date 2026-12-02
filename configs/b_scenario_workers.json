@@ -1,0 +1,29 @@
+{
+  "experiment": "b_scenario_workers",
+  "seed": 7,
+  "cluster": { "servers": 1, "replication": 0 },
+  "consistency": { "mode": "eventual" },
+  "model": {
+    "num_keys": 100000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.05,
+    "target": { "dist": "normal", "mean": 0.0, "std": 1.0 }
+  },
+  "workers": {
+    "count": 4,
+    "iterations": 600,
+    "compute_ms": { "dist": "lognormal", "median": 10, "sigma": 0.3 },
+    "stragglers": { "fraction": 0.0, "slowdown": 1 }
+  },
+  "access": { "mode": "sparse", "keys_per_iter": 1000, "zipf_s": 1.1, "scatter": true },
+  "gradient": { "type": "target_diff", "noise_std": 0.0 },
+  "scenario": [
+    { "at": { "time_s": 3 }, "action": "delay_link", "args": { "ms": 20, "jitter_ms": 5 } },
+    { "at": { "time_s": 5.5 }, "action": "delay_link", "args": { "ms": 0, "jitter_ms": 0 } },
+    { "at": { "iteration": 150 }, "action": "kill_worker", "target": 3 },
+    { "at": { "iteration": 220 }, "action": "add_worker", "args": { "count": 2 } },
+    { "at": { "time_s": 1 }, "action": "add_server" }
+  ],
+  "output": { "dir": "results/b_scenario_workers", "observer_every_ms": 500 }
+}
