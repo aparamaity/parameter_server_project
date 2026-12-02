@@ -106,6 +106,16 @@ func blockBounds(b uint64) (uint64, uint64) {
 
 // update records that worker pushed iteration iter to every key in r.
 func (rc *rangeClocks) update(r Range, worker uint32, iter uint64) {
+	rc.apply(r, func(c VClock) VClock { return c.with(worker, iter) })
+}
+
+// set overwrites the clock of every key in r (used when a range is installed
+// on its new owner, Part E). r must be bounded: it visits every block of r.
+func (rc *rangeClocks) set(r Range, c VClock) {
+	rc.apply(r, func(VClock) VClock { return c })
+}
+
+func (rc *rangeClocks) apply(r Range, f func(VClock) VClock) {
 	if r.Begin >= r.End {
 		return
 	}
@@ -113,7 +123,7 @@ func (rc *rangeClocks) update(r Range, worker uint32, iter uint64) {
 		bs, be := blockBounds(b)
 		lo, hi := max(r.Begin, bs), min(r.End, be)
 		if lo < hi {
-			rc.updateBlock(b, bs, be, lo, hi, worker, iter)
+			rc.applyBlock(b, bs, be, lo, hi, f)
 		}
 		if be >= r.End || be == ^uint64(0) {
 			return
@@ -121,7 +131,64 @@ func (rc *rangeClocks) update(r Range, worker uint32, iter uint64) {
 	}
 }
 
-func (rc *rangeClocks) updateBlock(b, bs, be, lo, hi uint64, worker uint32, iter uint64) {
+// ClockSegment is one range with one clock, as exported for a range transfer.
+type ClockSegment struct {
+	Range Range
+	Clock VClock
+}
+
+// segmentsIn returns the non-zero clock segments overlapping r, clipped to r.
+// Only stored blocks are visited, so r may be huge (the last server's range).
+func (rc *rangeClocks) segmentsIn(r Range) []ClockSegment {
+	var out []ClockSegment
+	for _, b := range rc.blocksIn(r) {
+		_, be := blockBounds(b)
+		segs := rc.blocks[b].segs
+		for i, sg := range segs {
+			end := be
+			if i+1 < len(segs) {
+				end = segs[i+1].begin
+			}
+			lo, hi := max(sg.begin, r.Begin), min(end, r.End)
+			if lo >= hi || len(sg.c) == 0 {
+				continue
+			}
+			if n := len(out); n > 0 && out[n-1].Range.End == lo && out[n-1].Clock.Equal(sg.c) {
+				out[n-1].Range.End = hi // join equal neighbours across a storage-block edge
+				continue
+			}
+			out = append(out, ClockSegment{Range{lo, hi}, sg.c})
+		}
+	}
+	return out
+}
+
+// clear forgets the clocks of r (the old owner after a transfer).
+func (rc *rangeClocks) clear(r Range) {
+	for _, b := range rc.blocksIn(r) {
+		bs, be := blockBounds(b)
+		if r.Begin <= bs && be <= r.End {
+			delete(rc.blocks, b) // the whole block lies inside r
+		} else {
+			rc.applyBlock(b, bs, be, max(r.Begin, bs), min(r.End, be), func(VClock) VClock { return nil })
+		}
+	}
+}
+
+// blocksIn lists the stored blocks overlapping r, in key order.
+func (rc *rangeClocks) blocksIn(r Range) []uint64 {
+	var idx []uint64
+	for b := range rc.blocks {
+		bs, be := blockBounds(b)
+		if bs < r.End && be > r.Begin {
+			idx = append(idx, b)
+		}
+	}
+	slices.Sort(idx)
+	return idx
+}
+
+func (rc *rangeClocks) applyBlock(b, bs, be, lo, hi uint64, f func(VClock) VClock) {
 	blk := rc.blocks[b]
 	if blk == nil {
 		blk = &clockBlockSegs{segs: []clockSeg{{begin: bs}}}
@@ -133,7 +200,7 @@ func (rc *rangeClocks) updateBlock(b, bs, be, lo, hi uint64, worker uint32, iter
 	}
 	for i := range blk.segs {
 		if s := &blk.segs[i]; s.begin >= lo && s.begin < hi {
-			s.c = s.c.with(worker, iter)
+			s.c = f(s.c)
 		}
 	}
 	blk.mergeEqual()

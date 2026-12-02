@@ -118,6 +118,8 @@ type Store struct {
 	clocks  *rangeClocks       // per-range vector clocks (Part C3)
 	cons    *consState         // progress clock, barriers, membership (Part C4); see consistency.go
 
+	outgoing []*outgoing // ranges being handed over (Part E); guarded by mu
+
 	kcMu      sync.Mutex           // guards keyCaches (Part D); taken alone, never with other locks
 	keyCaches map[uint32]*keyCache // per worker
 	kcHits    atomic.Int64

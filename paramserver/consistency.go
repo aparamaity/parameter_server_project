@@ -259,6 +259,11 @@ func (s *Store) applyLocked(keys []uint64, values []float64) {
 }
 
 func (s *Store) applyKeyLocked(k uint64, g []float64) {
+	for _, o := range s.outgoing { // Part E: record changes to a range being handed over
+		if o.r.contains(k) {
+			o.dirty[k] = true
+		}
+	}
 	w := s.weights[k]
 	if w == nil {
 		w = make([]float64, s.width)
