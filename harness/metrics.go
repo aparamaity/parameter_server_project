@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -57,6 +58,26 @@ type EventRecord struct {
 	Outcome string
 }
 
+// OracleRecord is one row of oracle.csv: the distance seen by worker 0's pull
+// after `Iteration` iterations, against the brief's closed form (section 5.5).
+type OracleRecord struct {
+	Iteration int
+	Measured  float64
+	Expected  float64
+}
+
+// RecoveryRecord reports the brief's recovery time for one scenario event:
+// theta(t) = completed pushes in the last 1 s; theta_pre = median theta over
+// the 5 s before the event; T_rec = first t after the event with
+// theta(t) >= 0.9 * theta_pre, minus the event time. Nil if never reached.
+type RecoveryRecord struct {
+	Action    string   `json:"action"`
+	TsNs      int64    `json:"ts_ns"`
+	ThetaPre  float64  `json:"theta_pre_pushes_per_s"`
+	RecoveryS *float64 `json:"recovery_s"` // null: throughput never returned to 90% before the run ended
+	Note      string   `json:"note,omitempty"`
+}
+
 // Metrics is safe for concurrent use by all workers.
 type Metrics struct {
 	mu     sync.Mutex
@@ -64,6 +85,20 @@ type Metrics struct {
 	iters  []IterRecord
 	conv   []ConvRecord
 	events []EventRecord
+	oracle []OracleRecord
+	series []ThroughputPoint // computed by Summarise
+}
+
+// ThroughputPoint is one row of throughput.csv.
+type ThroughputPoint struct {
+	TsNs         int64
+	PushesPerSec float64
+}
+
+func (m *Metrics) Oracle(r OracleRecord) {
+	m.mu.Lock()
+	m.oracle = append(m.oracle, r)
+	m.mu.Unlock()
 }
 
 func (m *Metrics) Op(r OpRecord) {
@@ -101,34 +136,64 @@ type Percentiles struct {
 
 // Summary is written to summary.json.
 type Summary struct {
-	Experiment           string      `json:"experiment"`
-	Seed                 uint64      `json:"seed"`
-	Servers              int         `json:"servers"`
-	Workers              int         `json:"workers"`
-	Iterations           int         `json:"iterations"`
-	Consistency          string      `json:"consistency"`
-	Tau                  int         `json:"tau"` // -1 means infinite (eventual)
-	DurationS            float64     `json:"duration_s"`
-	PushesCompleted      int         `json:"pushes_completed"`
-	ThroughputPushesPerS float64     `json:"throughput_pushes_per_s"`
-	Push                 Percentiles `json:"push_latency"`
-	Pull                 Percentiles `json:"pull_latency"`
-	FailedOps            int         `json:"failed_ops"`
-	WireBytesSent        int64       `json:"wire_bytes_sent"`     // all worker connections, exact
-	WireBytesReceived    int64       `json:"wire_bytes_received"` // all worker connections, exact
-	PayloadBytesOut      int64       `json:"payload_bytes_out"`
-	PayloadBytesIn       int64       `json:"payload_bytes_in"`
-	InitialDistance      float64     `json:"initial_distance"`
-	FinalDistance        float64     `json:"final_distance"`
-	MaxStaleness         int         `json:"max_staleness"`
-	MeanStaleness        float64     `json:"mean_staleness"`
+	Experiment           string           `json:"experiment"`
+	Seed                 uint64           `json:"seed"`
+	Servers              int              `json:"servers"`
+	Workers              int              `json:"workers"`
+	Iterations           int              `json:"iterations"`
+	Consistency          string           `json:"consistency"`
+	Tau                  int              `json:"tau"` // -1 means infinite (eventual)
+	DurationS            float64          `json:"duration_s"`
+	PushesCompleted      int              `json:"pushes_completed"`
+	ThroughputPushesPerS float64          `json:"throughput_pushes_per_s"`
+	Push                 Percentiles      `json:"push_latency"`
+	Pull                 Percentiles      `json:"pull_latency"`
+	FailedOps            int              `json:"failed_ops"`
+	WireBytesSent        int64            `json:"wire_bytes_sent"`     // all worker connections, exact
+	WireBytesReceived    int64            `json:"wire_bytes_received"` // all worker connections, exact
+	PayloadBytesOut      int64            `json:"payload_bytes_out"`
+	PayloadBytesIn       int64            `json:"payload_bytes_in"`
+	InitialDistance      float64          `json:"initial_distance"`
+	FinalDistance        *float64         `json:"final_distance"` // null if the model could not be read at the end (e.g. server killed)
+	MaxStaleness         int              `json:"max_staleness"`
+	MeanStaleness        float64          `json:"mean_staleness"`
+	OracleMaxRelError    *float64         `json:"oracle_max_rel_error,omitempty"` // dense full-range target_diff runs only
+	Recovery             []RecoveryRecord `json:"recovery"`
+	WorkerErrors         []string         `json:"worker_errors"`
 }
 
+// throughputStep is the sampling interval of theta(t); the window is 1 s (brief 5.7).
+const throughputStep = 100 * time.Millisecond
+
 // Summarise computes the aggregate figures from the recorded operations.
-func (m *Metrics) Summarise(s *Summary) {
+// startNs/endNs bound the run, for the throughput timeline.
+func (m *Metrics) Summarise(s *Summary, startNs, endNs int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var push, pull []float64
+	var pushTimes []int64
+	for _, o := range m.ops {
+		if o.Op == "push" && o.Status == "OK" {
+			pushTimes = append(pushTimes, o.TsNs)
+		}
+	}
+	m.series = throughputSeries(pushTimes, startNs, endNs)
+	s.Recovery = []RecoveryRecord{}
+	for _, e := range m.events {
+		if !strings.HasPrefix(e.Outcome, "ok") {
+			continue // only events that actually changed the system
+		}
+		s.Recovery = append(s.Recovery, recovery(m.series, e))
+	}
+	if len(m.oracle) > 0 {
+		worst := 0.0
+		for _, o := range m.oracle {
+			if o.Expected > 0 {
+				worst = max(worst, math.Abs(o.Measured-o.Expected)/o.Expected)
+			}
+		}
+		s.OracleMaxRelError = &worst
+	}
 	for _, o := range m.ops {
 		if o.Status != "OK" {
 			s.FailedOps++
@@ -155,6 +220,79 @@ func (m *Metrics) Summarise(s *Summary) {
 	if len(m.iters) > 0 {
 		s.MeanStaleness = float64(total) / float64(len(m.iters))
 	}
+}
+
+// throughputSeries samples theta(t) = pushes completed in (t - 1 s, t] every
+// throughputStep, from the first full window after the start to the end.
+func throughputSeries(pushTimes []int64, startNs, endNs int64) []ThroughputPoint {
+	slices.Sort(pushTimes)
+	var out []ThroughputPoint
+	window, step := int64(time.Second), int64(throughputStep)
+	lo, hi := 0, 0
+	for t := startNs + step; t <= endNs; t += step {
+		for hi < len(pushTimes) && pushTimes[hi] <= t {
+			hi++
+		}
+		for lo < hi && pushTimes[lo] <= t-window {
+			lo++
+		}
+		// Before 1 s has elapsed, scale the partial window up to a per-second rate.
+		span := min(window, t-startNs)
+		out = append(out, ThroughputPoint{TsNs: t, PushesPerSec: float64(hi-lo) * float64(time.Second) / float64(span)})
+	}
+	return out
+}
+
+func recovery(series []ThroughputPoint, e EventRecord) RecoveryRecord {
+	r := RecoveryRecord{Action: e.Action, TsNs: e.TsNs}
+	var pre []float64
+	for _, p := range series {
+		if p.TsNs < e.TsNs && p.TsNs >= e.TsNs-int64(5*time.Second) {
+			pre = append(pre, p.PushesPerSec)
+		}
+	}
+	if len(pre) == 0 {
+		r.Note = "no throughput samples before the event"
+		return r
+	}
+	slices.Sort(pre)
+	r.ThetaPre = pre[len(pre)/2]
+	if len(pre) < 50 {
+		r.Note = fmt.Sprintf("only %.1f s of history before the event (brief uses 5 s)", float64(len(pre))*throughputStep.Seconds())
+	}
+	// Interpretation of the brief's definition: theta(t) uses a 1 s sliding window,
+	// so just after any event it still counts pre-event pushes and is >= 0.9*theta_pre.
+	// Read literally, every event would "recover" within one sample. We therefore
+	// look for the dip first: the first sample after the event with
+	// theta < 0.9*theta_pre. If there is none, recovery is 0. Otherwise T_rec is
+	// the first sample after the dip with theta >= 0.9*theta_pre, minus t_f.
+	threshold := 0.9 * r.ThetaPre
+	dipped, after := false, 0
+	for _, p := range series {
+		if p.TsNs <= e.TsNs {
+			continue
+		}
+		after++
+		if !dipped {
+			dipped = p.PushesPerSec < threshold
+			continue
+		}
+		if p.PushesPerSec >= threshold {
+			v := float64(p.TsNs-e.TsNs) / float64(time.Second)
+			r.RecoveryS = &v
+			return r
+		}
+	}
+	if after < 10 { // less than 1 s of samples after the event: cannot judge recovery
+		r.Note = strings.TrimPrefix(r.Note+"; run ended within 1 s of the event: not recovered", "; ")
+		return r
+	}
+	if !dipped {
+		zero := 0.0
+		r.RecoveryS = &zero
+		r.Note = strings.TrimPrefix(r.Note+"; no dip below 90% of theta_pre", "; ")
+	}
+	return r
 }
 
 // percentiles uses the nearest-rank method.
@@ -203,7 +341,21 @@ func (m *Metrics) WriteFiles(dir string, s *Summary) error {
 	for _, e := range m.events {
 		events = append(events, []string{i64(e.TsNs), e.Action, e.Args, e.Outcome})
 	}
-	for name, rows := range map[string][][]string{"ops.csv": ops, "iterations.csv": iters, "convergence.csv": conv, "events.csv": events} {
+	thr := [][]string{{"ts_ns", "pushes_per_s"}}
+	for _, p := range m.series {
+		thr = append(thr, []string{i64(p.TsNs), f64(p.PushesPerSec)})
+	}
+	files := map[string][][]string{"ops.csv": ops, "iterations.csv": iters, "convergence.csv": conv,
+		"events.csv": events, "throughput.csv": thr}
+	if len(m.oracle) > 0 {
+		orc := [][]string{{"iteration", "measured_dist", "oracle_dist", "rel_error"}}
+		for _, o := range m.oracle {
+			rel := math.Abs(o.Measured-o.Expected) / o.Expected
+			orc = append(orc, []string{itoa(o.Iteration), f64(o.Measured), f64(o.Expected), f64(rel)})
+		}
+		files["oracle.csv"] = orc
+	}
+	for name, rows := range files {
 		if err := writeCSV(filepath.Join(dir, name), rows); err != nil {
 			return err
 		}

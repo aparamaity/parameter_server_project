@@ -64,6 +64,9 @@ func (c *Cluster) Kill(i int) error {
 	return c.procs[i].Process.Kill()
 }
 
+// KillServer implements Control for the scenario engine.
+func (c *Cluster) KillServer(i int) error { return c.Kill(i) }
+
 // Stop kills every node and closes the log files.
 func (c *Cluster) Stop() {
 	for _, p := range c.procs {

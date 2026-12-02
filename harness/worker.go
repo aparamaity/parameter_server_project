@@ -8,53 +8,75 @@ import (
 	"dscoursework/paramserver"
 )
 
-// Progress tracks, for every worker, the highest iteration t such that the
-// pushes of iterations 1..t have all completed (been acknowledged). Pushes are
+// Progress tracks, for every *active* worker, the highest iteration t such that
+// the pushes of all its iterations up to t have been acknowledged. Pushes are
 // tracked contiguously because acknowledgements can arrive out of order.
+// Workers can join (Add) and be killed (Remove) during a run.
 type Progress struct {
 	mu        sync.Mutex
-	contig    []int          // per worker: all pushes 1..contig[w] are acknowledged
-	completed []map[int]bool // per worker: acknowledged iterations above contig
+	contig    map[int]int          // worker -> all pushes up to contig[w] acknowledged
+	completed map[int]map[int]bool // worker -> acknowledged iterations above contig
 }
 
-func NewProgress(workers int) *Progress {
-	p := &Progress{contig: make([]int, workers), completed: make([]map[int]bool, workers)}
-	for i := range p.completed {
-		p.completed[i] = map[int]bool{}
-	}
-	return p
+func NewProgress() *Progress {
+	return &Progress{contig: map[int]int{}, completed: map[int]map[int]bool{}}
+}
+
+// Add registers a worker whose first iteration is start (so start-1 counts as done).
+func (p *Progress) Add(worker, start int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.contig[worker] = start - 1
+	p.completed[worker] = map[int]bool{}
+}
+
+// Remove forgets a worker (killed), so it no longer holds back Min.
+func (p *Progress) Remove(worker int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.contig, worker)
+	delete(p.completed, worker)
 }
 
 func (p *Progress) Complete(worker, t int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.completed[worker][t] = true
-	for p.completed[worker][p.contig[worker]+1] {
-		delete(p.completed[worker], p.contig[worker]+1)
+	done, ok := p.completed[worker]
+	if !ok {
+		return // worker was removed
+	}
+	done[t] = true
+	for done[p.contig[worker]+1] {
+		delete(done, p.contig[worker]+1)
 		p.contig[worker]++
 	}
 }
 
-// Min is the iteration that every worker has fully completed.
+// Min is the iteration every active worker has fully completed: the progress
+// of the slowest worker (brief 5.6 iteration triggers). 0 if no worker is active.
 func (p *Progress) Min() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m := p.contig[0]
-	for _, c := range p.contig[1:] {
-		m = min(m, c)
+	first, m := true, 0
+	for _, c := range p.contig {
+		if first || c < m {
+			m, first = c, false
+		}
 	}
 	return m
 }
 
 // worker holds everything one emulated worker needs.
 type worker struct {
-	id       int
-	cfg      *Config
-	stream   *WorkerStream
-	client   *paramserver.Client
-	metrics  *Metrics
-	progress *Progress
-	onPull   func(t int, target paramserver.Target, data []float64) // optional hook (oracle checks)
+	id         int
+	start      int // first iteration (1, or the current iteration for a worker added mid-run)
+	cfg        *Config
+	stream     *WorkerStream
+	client     *paramserver.Client
+	metrics    *Metrics
+	progress   *Progress
+	onPull     func(t int, target paramserver.Target, data []float64) // optional hook (oracle checks)
+	beforeIter func()                                                 // optional hook, called at the start of every iteration (scenario triggers)
 }
 
 // run executes the loop of brief section 5.4:
@@ -75,7 +97,13 @@ func (w *worker) run(ctx context.Context) error {
 	var inflight sync.WaitGroup
 	defer inflight.Wait()
 
-	for t := 1; t <= T; t++ {
+	for t := max(w.start, 1); t <= T; t++ {
+		if w.beforeIter != nil {
+			w.beforeIter()
+		}
+		if err := ctx.Err(); err != nil {
+			return err // killed by a scenario event (or the run was cancelled)
+		}
 		target := w.stream.NextTarget()
 		keys := ExpandKeys(target)
 		compute := w.stream.NextCompute() // drawn every iteration, so the stream stays aligned
@@ -83,7 +111,7 @@ func (w *worker) run(ctx context.Context) error {
 
 		// wait_for_bound(t - tau - 1): tau = 0 waits for the previous push,
 		// tau = -1 (eventual) never waits.
-		if j := t - tau - 1; tau >= 0 && j >= 1 {
+		if j := t - tau - 1; tau >= 0 && j >= max(w.start, 1) {
 			if _, err := pushes[j].Wait(ctx); err != nil {
 				return err // the failed push itself is recorded by its own goroutine
 			}

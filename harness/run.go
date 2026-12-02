@@ -11,93 +11,268 @@ import (
 	"dscoursework/paramserver"
 )
 
-// Run executes one experiment against a parameter server already listening at
-// addr, then writes all metric files into cfg.Output.Dir (unless it is empty).
+// runState is one experiment in progress. Workers can be added and killed while
+// it runs (scenario actions), so they are tracked in a map guarded by mu.
+type runState struct {
+	cfg      *Config
+	wl       *Workload
+	metrics  *Metrics
+	progress *Progress
+	addr     string
+	ctl      Control
+	start    time.Time
+	ctx      context.Context // cancelled when the run ends
+
+	mu      sync.Mutex
+	workers map[int]*workerHandle
+	clients []*paramserver.Client // every client ever opened, for wire-byte totals
+	proxies map[int]*linkProxy    // per-worker link proxies; nil when no delay_link event exists
+	nextID  int
+	errs    []error
+	active  int        // workers still running; guarded by mu
+	idle    *sync.Cond // signalled when active drops to zero
+	ended   bool       // set once the run is over: no more workers may start
+
+	scMu      sync.Mutex    // guards the scenario state below
+	scPending []EventConfig // events not yet fired
+	scEnded   bool
+}
+
+type workerHandle struct {
+	w      *worker
+	cancel context.CancelFunc
+	killed bool
+}
+
+// Run executes one experiment against a parameter server at addr and writes all
+// metric files into cfg.Output.Dir (unless empty). ctl may be nil, in which case
+// kill_server events are recorded as errors.
 //
 // Every worker gets its own client connection, so one worker's traffic never
 // queues behind another's on the same socket. A separate observer client
 // periodically pulls the whole model to measure convergence (brief 5.1).
-func Run(ctx context.Context, cfg *Config, addr string) (*Summary, error) {
-	wl := NewWorkload(cfg)
-	m := &Metrics{}
-	progress := NewProgress(cfg.Workers.Count)
-
-	workers := make([]*worker, cfg.Workers.Count)
-	for i := range workers {
-		c, err := paramserver.Dial(addr)
-		if err != nil {
-			return nil, fmt.Errorf("worker %d: %w", i, err)
-		}
-		defer c.Close()
-		workers[i] = &worker{id: i, cfg: cfg, stream: wl.Stream(i), client: c, metrics: m, progress: progress}
+func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rs := &runState{
+		cfg: cfg, wl: NewWorkload(cfg), metrics: &Metrics{}, progress: NewProgress(),
+		addr: addr, ctl: ctl, ctx: runCtx, workers: map[int]*workerHandle{},
+		scPending: append([]EventConfig(nil), cfg.Scenario...),
 	}
-	observer, err := paramserver.Dial(addr)
+	rs.idle = sync.NewCond(&rs.mu)
+	for _, e := range cfg.Scenario {
+		if e.Action == "delay_link" {
+			rs.proxies = map[int]*linkProxy{}
+		}
+	}
+	defer rs.closeAll()
+
+	observer, err := paramserver.Dial(addr) // the observer is never delayed
 	if err != nil {
 		return nil, fmt.Errorf("observer: %w", err)
 	}
 	defer observer.Close()
 
-	start := time.Now()
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	// Observer: samples dist(w, w*) every observer_every_ms until the workers finish.
-	obsDone := make(chan struct{})
-	go func() {
-		defer close(obsDone)
-		every := time.Duration(cfg.Output.ObserverEveryMs) * time.Millisecond
-		if every <= 0 {
-			return
-		}
-		tick := time.NewTicker(every)
-		defer tick.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-tick.C:
-				if d, err := Distance(runCtx, observer, wl, cfg); err == nil {
-					m.Conv(ConvRecord{TsNs: nowNs(), Iteration: progress.Min(), Dist: d, Source: "observer"})
-				}
-			}
-		}
-	}()
-
-	var wg sync.WaitGroup
-	errs := make([]error, len(workers))
-	for i, w := range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = w.run(runCtx)
-		}()
+	rs.start = time.Now()
+	if _, err := rs.addWorkers(cfg.Workers.Count); err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	duration := time.Since(start)
+
+	scenarioDone := make(chan struct{})
+	go func() { defer close(scenarioDone); rs.runScenarioTicker(runCtx) }()
+	obsDone := make(chan struct{})
+	go func() { defer close(obsDone); rs.observe(runCtx, observer) }()
+
+	rs.mu.Lock()
+	for rs.active > 0 { // all workers finished, failed or were killed
+		rs.idle.Wait()
+	}
+	rs.ended = true
+	rs.mu.Unlock()
+	duration := time.Since(rs.start)
 	cancel()
+	<-scenarioDone
 	<-obsDone
 
 	s := &Summary{
 		Experiment: cfg.Experiment, Seed: cfg.Seed, Servers: cfg.Cluster.Servers,
 		Workers: cfg.Workers.Count, Iterations: cfg.Workers.Iterations,
 		Consistency: cfg.Consistency.Mode, Tau: cfg.Consistency.TauValue(),
-		DurationS: duration.Seconds(), InitialDistance: norm(wl.Target),
+		DurationS: duration.Seconds(), InitialDistance: norm(rs.wl.Target),
 	}
-	for _, w := range workers {
-		s.WireBytesSent += w.client.BytesSent()
-		s.WireBytesReceived += w.client.BytesReceived()
+	rs.mu.Lock()
+	for _, c := range rs.clients {
+		s.WireBytesSent += c.BytesSent()
+		s.WireBytesReceived += c.BytesReceived()
 	}
-	if d, err := Distance(ctx, observer, wl, cfg); err == nil {
-		s.FinalDistance = d
-		m.Conv(ConvRecord{TsNs: nowNs(), Iteration: progress.Min(), Dist: d, Source: "final"})
+	for _, e := range rs.errs {
+		s.WorkerErrors = append(s.WorkerErrors, e.Error())
 	}
-	m.Summarise(s)
+	runErr := errors.Join(rs.errs...)
+	rs.mu.Unlock()
+
+	if d, err := Distance(ctx, observer, rs.wl, cfg); err == nil {
+		s.FinalDistance = &d
+		rs.metrics.Conv(ConvRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Dist: d, Source: "final"})
+	}
+	rs.metrics.Summarise(s, rs.start.UnixNano(), rs.start.Add(duration).UnixNano())
 	if cfg.Output.Dir != "" {
-		if err := m.WriteFiles(cfg.Output.Dir, s); err != nil {
+		if err := rs.metrics.WriteFiles(cfg.Output.Dir, s); err != nil {
 			return s, err
 		}
 	}
-	return s, errors.Join(errs...)
+	return s, runErr
+}
+
+// addWorkers starts n new workers. Workers added mid-run join at the current
+// iteration of the slowest worker, rather than starting again from iteration 1.
+func (rs *runState) addWorkers(n int) ([]int, error) {
+	startIter := rs.progress.Min() + 1
+	var ids []int
+	for i := 0; i < n; i++ {
+		rs.mu.Lock()
+		if rs.ended {
+			rs.mu.Unlock()
+			return ids, fmt.Errorf("run has ended")
+		}
+		id := rs.nextID
+		rs.nextID++
+		addr := rs.addr
+		if rs.proxies != nil {
+			p, err := newLinkProxy(rs.addr)
+			if err != nil {
+				rs.mu.Unlock()
+				return ids, err
+			}
+			rs.proxies[id] = p
+			addr = p.Addr()
+		}
+		rs.mu.Unlock()
+
+		c, err := paramserver.Dial(addr)
+		if err != nil {
+			return ids, fmt.Errorf("worker %d: %w", id, err)
+		}
+		wctx, cancel := context.WithCancel(rs.ctx)
+		w := &worker{id: id, start: startIter, cfg: rs.cfg, stream: rs.wl.Stream(id), client: c,
+			metrics: rs.metrics, progress: rs.progress, beforeIter: rs.pollScenario}
+		if id == 0 && rs.oracleApplies() {
+			w.onPull = rs.oracleHook
+		}
+		h := &workerHandle{w: w, cancel: cancel}
+		rs.progress.Add(id, startIter)
+
+		rs.mu.Lock()
+		rs.workers[id] = h
+		rs.clients = append(rs.clients, c)
+		rs.active++
+		rs.mu.Unlock()
+
+		go func() {
+			err := w.run(wctx)
+			rs.mu.Lock()
+			defer rs.mu.Unlock()
+			if err != nil && !h.killed {
+				rs.errs = append(rs.errs, fmt.Errorf("worker %d: %w", id, err))
+			}
+			rs.active--
+			if rs.active == 0 {
+				rs.idle.Broadcast()
+			}
+		}()
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+// killWorker terminates a worker abruptly (kill_worker): its context is
+// cancelled and its connection closed, so in-flight calls fail immediately.
+// Pushes that already reached the server may still have been applied.
+func (rs *runState) killWorker(id int) error {
+	rs.mu.Lock()
+	h, ok := rs.workers[id]
+	if ok {
+		h.killed = true
+	}
+	rs.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("no worker %d", id)
+	}
+	rs.progress.Remove(id)
+	h.cancel()
+	return h.w.client.Close()
+}
+
+// setDelay applies delay_link to one worker's link, or to every link if worker < 0.
+func (rs *runState) setDelay(worker int, ms, jitter int64) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.proxies == nil {
+		return fmt.Errorf("link proxies not enabled")
+	}
+	if worker < 0 {
+		for _, p := range rs.proxies {
+			p.SetDelay(ms, jitter)
+		}
+		return nil
+	}
+	p, ok := rs.proxies[worker]
+	if !ok {
+		return fmt.Errorf("no worker %d", worker)
+	}
+	p.SetDelay(ms, jitter)
+	return nil
+}
+
+func (rs *runState) closeAll() {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	for _, c := range rs.clients {
+		c.Close()
+	}
+	for _, p := range rs.proxies {
+		p.Close()
+	}
+}
+
+// observe samples dist(w, w*) every observer_every_ms until the run ends.
+func (rs *runState) observe(ctx context.Context, observer *paramserver.Client) {
+	every := time.Duration(rs.cfg.Output.ObserverEveryMs) * time.Millisecond
+	if every <= 0 {
+		return
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if d, err := Distance(ctx, observer, rs.wl, rs.cfg); err == nil {
+				rs.metrics.Conv(ConvRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Dist: d, Source: "observer"})
+			}
+		}
+	}
+}
+
+// oracleApplies: the brief's closed form assumes every key is updated by all m
+// workers in every iteration, which holds when each pull/push covers every key.
+func (rs *runState) oracleApplies() bool {
+	a := rs.cfg.Access
+	return a.Mode == "dense" && a.RangeSize == rs.cfg.Model.NumKeys && rs.cfg.Gradient.Type == "target_diff"
+}
+
+// oracleHook runs on worker 0's pulls. The pull of iteration t returns the
+// model after iteration t-1, so it is compared with |1 - eta*m|^(t-1) * ||w(0) - w*||.
+func (rs *runState) oracleHook(t int, _ paramserver.Target, data []float64) {
+	sum := 0.0
+	for i, v := range data {
+		d := v - rs.wl.Target[i]
+		sum += d * d
+	}
+	m := float64(rs.cfg.Workers.Count)
+	want := math.Pow(math.Abs(1-rs.cfg.Model.LearningRate*m), float64(t-1)) * norm(rs.wl.Target)
+	rs.metrics.Oracle(OracleRecord{Iteration: t - 1, Measured: math.Sqrt(sum), Expected: want})
 }
 
 // Distance pulls the whole model and returns the Euclidean distance ||w - w*|| (brief 5.5).

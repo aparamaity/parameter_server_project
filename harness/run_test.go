@@ -30,7 +30,15 @@ func startServer(t *testing.T, width int, rate float64) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { l.Close() })
-	go srv.Accept(l)
+	go func() { // like srv.Accept, but without logging when the test closes the listener
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go srv.ServeConn(conn)
+		}
+	}()
 	return l.Addr().String()
 }
 
@@ -56,13 +64,13 @@ func TestSingleWorkerMatchesOracle(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1))
+	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := math.Pow(1-0.1, 25) * s.InitialDistance
-	if rel := math.Abs(s.FinalDistance-want) / want; rel > 1e-12 {
-		t.Fatalf("final distance %.15g, oracle %.15g (relative error %.2g)", s.FinalDistance, want, rel)
+	if rel := math.Abs(*s.FinalDistance-want) / want; rel > 1e-12 {
+		t.Fatalf("final distance %.15g, oracle %.15g (relative error %.2g)", *s.FinalDistance, want, rel)
 	}
 }
 
@@ -80,7 +88,7 @@ func TestFixedGradientsExactlyOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := startServer(t, 2, cfg.Model.LearningRate)
-	if _, err := Run(context.Background(), cfg, addr); err != nil {
+	if _, err := Run(context.Background(), cfg, addr, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -118,7 +126,7 @@ func TestMetricFilesWritten(t *testing.T) {
 	cfg := baseConfig(t)
 	cfg.Workers.Count, cfg.Workers.Iterations = 3, 5
 	cfg.Output.ObserverEveryMs = 1
-	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1))
+	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

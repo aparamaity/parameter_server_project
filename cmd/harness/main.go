@@ -40,6 +40,7 @@ func main() {
 	}
 
 	target := *addr
+	var ctl harness.Control
 	if target == "" {
 		cluster, err := harness.StartCluster(*binDir, 1, cfg.Model.ValueWidth, cfg.Model.LearningRate,
 			filepath.Join(cfg.Output.Dir, "logs"))
@@ -47,12 +48,12 @@ func main() {
 			log.Fatal(err)
 		}
 		defer cluster.Stop()
-		target = cluster.Addr(0)
+		target, ctl = cluster.Addr(0), cluster
 	} else {
-		log.Printf("using existing server %s: make sure its -width and -rate match the config", target)
+		log.Printf("using existing server %s: make sure its -width and -rate match the config; kill_server events are disabled", target)
 	}
 
-	summary, runErr := harness.Run(context.Background(), cfg, target)
+	summary, runErr := harness.Run(context.Background(), cfg, target, ctl)
 	if summary != nil {
 		js, _ := json.MarshalIndent(summary, "", "  ")
 		fmt.Println(string(js))
