@@ -148,7 +148,8 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		}
 		id := rs.nextID
 		rs.nextID++
-		var opts paramserver.ConnectOptions
+		// Registered workers are awaited by sequential barriers and bounded pulls (C4).
+		opts := paramserver.ConnectOptions{Register: true, StartIteration: uint64(startIter)}
 		if rs.proxies != nil {
 			links := &workerLinks{proxies: map[string]*linkProxy{}}
 			rs.proxies[id] = links
@@ -194,7 +195,8 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 }
 
 // killWorker terminates a worker abruptly (kill_worker): its context is
-// cancelled and its connection closed, so in-flight calls fail immediately.
+// cancelled, it is deregistered, and its connections are closed, so in-flight
+// calls fail immediately.
 // Pushes that already reached the server may still have been applied.
 func (rs *runState) killWorker(id int) error {
 	rs.mu.Lock()
@@ -208,7 +210,13 @@ func (rs *runState) killWorker(id int) error {
 	}
 	rs.progress.Remove(id)
 	h.cancel()
-	return h.w.client.Close()
+	// Deregister so barriers and bounded pulls stop waiting for it. This stands in
+	// for instant failure detection; real heartbeat detection is Part F4.
+	leaveErr := h.w.client.Leave()
+	if err := h.w.client.Close(); err != nil {
+		return err
+	}
+	return leaveErr
 }
 
 // setDelay applies delay_link to one worker's link, or to every link if worker < 0.

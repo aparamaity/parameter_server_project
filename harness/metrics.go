@@ -39,7 +39,7 @@ type IterRecord struct {
 	Iteration int
 	TStartNs  int64
 	TEndNs    int64
-	Staleness int
+	Staleness int // (t-1) minus the iteration all workers' updates are known to be included up to
 }
 
 // ConvRecord is one row of convergence.csv.

@@ -27,6 +27,15 @@ type Manager struct {
 	servers  []serverInfo
 	current  OwnershipMap // Version 0 = not ready yet
 	ready    chan struct{}
+	workers  map[uint32]uint64 // active workers -> first iteration (Part C4 membership)
+	membersV uint64
+	memberMu sync.Mutex // serialises membership broadcasts, so servers see versions in order
+}
+
+// WorkerArgs identifies a worker joining (with its first iteration) or leaving.
+type WorkerArgs struct {
+	Worker uint32
+	Start  uint64
 }
 
 type serverInfo struct {
@@ -52,7 +61,8 @@ func NewManager(expected int, numKeys uint64, width int, rule UpdateRule) (*Mana
 	if _, err := rule.compile(); err != nil {
 		return nil, err
 	}
-	return &Manager{expected: expected, numKeys: numKeys, width: width, rule: rule, ready: make(chan struct{})}, nil
+	return &Manager{expected: expected, numKeys: numKeys, width: width, rule: rule, ready: make(chan struct{}),
+		workers: map[uint32]uint64{}}, nil
 }
 
 // Register is called by each server at start-up (RPC "Manager.Register").
@@ -188,6 +198,43 @@ func (m *Manager) Stats(_ struct{}, reply *ClusterStats) error {
 		}
 		reply.Servers = append(reply.Servers, st)
 		reply.Clocks += st.Clocks
+	}
+	return nil
+}
+
+// RegisterWorker adds a worker to the active set and tells every server before
+// replying, so the worker's first push is never awaited by nobody
+// (RPC "Manager.RegisterWorker").
+func (m *Manager) RegisterWorker(args WorkerArgs, _ *Ack) error {
+	if args.Start == 0 {
+		args.Start = 1
+	}
+	return m.changeMembers(func(w map[uint32]uint64) { w[args.Worker] = args.Start })
+}
+
+// DeregisterWorker removes a worker (left, or declared failed), so barriers and
+// bounded pulls stop waiting for it (RPC "Manager.DeregisterWorker").
+func (m *Manager) DeregisterWorker(args WorkerArgs, _ *Ack) error {
+	return m.changeMembers(func(w map[uint32]uint64) { delete(w, args.Worker) })
+}
+
+func (m *Manager) changeMembers(change func(map[uint32]uint64)) error {
+	<-m.ready
+	m.memberMu.Lock()
+	defer m.memberMu.Unlock()
+	m.mu.Lock()
+	change(m.workers)
+	m.membersV++
+	msg := Members{Version: m.membersV, Start: make(map[uint32]uint64, len(m.workers))}
+	for w, st := range m.workers {
+		msg.Start[w] = st
+	}
+	n := len(m.servers)
+	m.mu.Unlock()
+	for id := 0; id < n; id++ {
+		if err := m.callServer(uint32(id), "ParameterServer.SetMembers", msg); err != nil {
+			return fmt.Errorf("server %d: %w", id, err)
+		}
 	}
 	return nil
 }

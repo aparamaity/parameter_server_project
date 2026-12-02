@@ -68,6 +68,11 @@ type Values struct {
 	Width   int
 	Retries int    // filled in by a routed client
 	Clock   VClock // max clock over the pulled keys: the freshest update each worker contributed
+	// Progress is the iteration every active worker has completed on the
+	// server(s) that answered (the minimum of the progress clock; Part C4).
+	// HasProgress is false when no worker set is known (standalone use).
+	Progress    uint64
+	HasProgress bool
 }
 
 // Store serializes pushes so concurrent read-modify-write operations cannot
@@ -92,6 +97,7 @@ type Store struct {
 	owned   []Range            // sorted, merged; meaningful only when managed
 	version uint64             // ownership map version of the last assignment
 	clocks  *rangeClocks       // per-range vector clocks (Part C3)
+	cons    *consState         // progress clock, barriers, membership (Part C4); see consistency.go
 }
 
 // Assignment is sent by the manager: the ranges this server owns from now on.
@@ -183,7 +189,7 @@ func NewStore(width int, learningRate float64) (*Store, error) {
 		return nil, err
 	}
 	return &Store{weights: make(map[uint64][]float64), width: width, rule: rule, update: update,
-		applied: map[uint32]*seqSet{}, clocks: newRangeClocks()}, nil
+		applied: map[uint32]*seqSet{}, clocks: newRangeClocks(), cons: newConsState()}, nil
 }
 
 // SetUpdater replaces the update rule for all later pushes (RPC "ParameterServer.SetUpdater").
@@ -209,11 +215,12 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 		}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(req.Values)%s.width != 0 || len(req.Values)/s.width != len(keys) {
+		s.mu.Unlock()
 		return errorf(CodeInvalidArgument, "got %d values for %d keys of width %d", len(req.Values), len(keys), s.width)
 	}
 	if err := s.checkOwned(req.Target, keys); err != nil {
+		s.mu.Unlock()
 		return err // rejected before anything is applied or recorded
 	}
 	if req.Task.Seq != 0 {
@@ -225,31 +232,29 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 		if set.has(req.Task.Seq) {
 			reply.Duplicate = true // already applied: acknowledge without applying again
 			reply.Clock = s.clocks.maxOver(req.Target, keys)
+			s.mu.Unlock()
 			return nil
 		}
 		set.add(req.Task.Seq)
 	}
-	for i, key := range keys {
-		w := s.weights[key]
-		if w == nil {
-			w = make([]float64, s.width)
-			s.weights[key] = w
+	if req.Consistency.Mode == Sequential && req.Iteration > 0 {
+		// C4: buffer in iteration t's barrier; acknowledge once it is applied.
+		s.mu.Unlock()
+		if err := s.arriveSequential(req, keys); err != nil {
+			return err
 		}
-		for j := range w {
-			w[j] = s.update(w[j], req.Values[i*s.width+j])
-		}
+		s.mu.RLock()
+		reply.Clock = s.clocks.maxOver(req.Target, keys)
+		s.mu.RUnlock()
+		return nil
 	}
-	// C3: record (worker, iteration) on the pushed keys' clocks. A push splits
-	// clock ranges only at its own boundaries. Pushes without an iteration
-	// number (e.g. the quick-start example) carry no logical time.
-	if req.Iteration > 0 {
-		if req.Target.Dense {
-			s.clocks.update(Range{req.Target.Begin, req.Target.End}, req.Task.Worker, req.Iteration)
-		} else {
-			s.clocks.updateKeys(keys, req.Task.Worker, req.Iteration)
-		}
-	}
+	s.applyLocked(keys, req.Values)
+	s.recordClockLocked(req.Target, keys, req.Task.Worker, req.Iteration) // C3
 	reply.Clock = s.clocks.maxOver(req.Target, keys)
+	s.mu.Unlock()
+	if req.Iteration > 0 {
+		s.markApplied(req.Task.Worker, req.Iteration) // C4: advance the progress clock
+	}
 	return nil
 }
 
@@ -299,6 +304,15 @@ func (s *Store) Pull(req PullRequest, reply *Values) error {
 	if err != nil {
 		return err
 	}
+	// C4: wait (holding no lock) until the consistency bound for this iteration holds.
+	if req.Iteration > 0 {
+		if err := s.waitForPull(req.Iteration, req.Consistency); err != nil {
+			return err
+		}
+	}
+	s.cons.mu.Lock() // read progress before taking s.mu (lock order consMu -> s.mu)
+	reply.Progress, reply.HasProgress = s.cons.minProgressLocked()
+	s.cons.mu.Unlock()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if err := s.checkOwned(req.Target, keys); err != nil {

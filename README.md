@@ -149,6 +149,29 @@ sh scripts/x2_scaling.sh 3      # X2: the same workload on 1, 2, 4, 8 servers, 3
 ./bin/harness -config configs/c3_clocks_sparse.json         # random single keys: grows towards one per key
 ```
 
+### Consistency models (Part C4)
+
+Set per call with `CallOptions{Iteration: t, Consistency: paramserver.Consistency{Mode: ..., Tau: ...}}`
+(the harness takes `consistency.mode` and `consistency.tau` from the config). Workers
+connect with `ConnectOptions{Register: true}` so that servers know whom to wait for;
+`client.Leave()` deregisters.
+
+| Mode | What the servers do | Guarantee |
+|---|---|---|
+| `Sequential` (tau = 0) | Buffer iteration t's pushes; apply their sum once every active worker's push for t has arrived; a pull for t waits until t-1 is applied | Every pull for t sees exactly w(t-1): the X1 oracle holds for any number of workers |
+| `Bounded` (tau) | Apply pushes on arrival; a pull for t waits until every active worker has completed t-tau-1 | Server-reported staleness <= tau |
+| `Eventual` | Apply on arrival; never wait | Every push is eventually applied; no staleness bound |
+
+- Each server keeps a progress clock (per worker: the last iteration fully applied
+  there). A push for iteration t also sends an empty "tick" to servers it does not
+  touch, in sequential and bounded modes, so every server sees every worker's progress.
+- Pull replies carry `Progress` (the least-advanced worker's iteration on the
+  servers that answered); the harness reports staleness as (t-1) - Progress.
+- Membership: workers register with the manager, which tells every server.
+  A killed worker is deregistered by the harness at once (a stand-in for failure
+  detection, which is Part F4), so barriers and bounded pulls do not block forever.
+- Waiting pulls and buffered pushes give up after 2 minutes with `TIMEOUT`.
+
 ## API and semantics
 
 - `Dial(address)` connects to a server; `Close()` closes the connection.
@@ -188,11 +211,10 @@ Implemented: default SGD update, configurable learning rate and vector width,
 key lists/ranges, RPC client/server, asynchronous handles, concurrency protection,
 update-rule registration, task dependencies with failure propagation, task ids
 with duplicate suppression, typed errors, the Part B harness, distribution
-(manager, range partitioning, client routing with map refresh) and per-range
-vector clocks.
+(manager, range partitioning, client routing with map refresh), per-range
+vector clocks, and sequential / bounded-delay / eventual consistency.
 
-Not implemented yet: consistency policies (Part C, in progress), communication
-optimisations (Part D), elasticity (Part E), replication and fault tolerance
-(Part F).
+Not implemented yet: communication optimisations (Part D), elasticity (Part E),
+replication and fault tolerance (Part F).
 
 

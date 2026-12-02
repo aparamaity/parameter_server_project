@@ -22,6 +22,11 @@ type ConnectOptions struct {
 	RewriteAddr func(serverAddr string) string
 	// ReadyTimeout bounds how long Connect waits for the cluster to publish a map.
 	ReadyTimeout time.Duration
+	// Register makes this client an active worker (Part C4): servers then wait
+	// for its pushes in sequential and bounded modes. Observers leave it false.
+	Register bool
+	// StartIteration is the first iteration a registered worker takes part in (default 1).
+	StartIteration uint64
 }
 
 // router hides where keys live (brief C1): it caches the ownership map, splits
@@ -73,7 +78,32 @@ func Connect(managerAddr string, worker uint32, opts ...ConnectOptions) (*Client
 		time.Sleep(50 * time.Millisecond)
 	}
 	c.router = r
+	if o.Register {
+		if err := r.callManager("Manager.RegisterWorker", WorkerArgs{Worker: worker, Start: o.StartIteration}); err != nil {
+			r.close()
+			return nil, err
+		}
+	}
 	return c, nil
+}
+
+func (r *router) callManager(method string, args any) error {
+	r.mu.Lock()
+	mgr := r.mgr
+	r.mu.Unlock()
+	if mgr == nil {
+		if err := r.fetchMap(); err != nil { // reconnects
+			return err
+		}
+		r.mu.Lock()
+		mgr = r.mgr
+		r.mu.Unlock()
+	}
+	var ack Ack
+	if err := mgr.Call(method, args, &ack); err != nil {
+		return classify(err)
+	}
+	return nil
 }
 
 func (r *router) snapshot() OwnershipMap {
@@ -218,6 +248,9 @@ func (r *router) do(m OwnershipMap, parts []*part, width int, isPush bool, fn fu
 		var next []*part
 		for _, p := range failed {
 			subs := m.resplit(p, width)
+			if len(subs) == 0 && p.n == 0 {
+				subs = []*part{p} // an empty "tick" part: resend it to the same server
+			}
 			if len(subs) == 1 && subs[0].addr == p.addr {
 				subs[0].seq = p.seq // same keys, same server: same task id
 			} else if isPush {
@@ -255,6 +288,9 @@ func (r *router) push(req PushRequest) (Ack, error) {
 		return Ack{}, errorf(CodeInvalidArgument, "got %d values for %d keys of width %d", len(req.Values), n, m.Width)
 	}
 	parts := m.split(req.Target, req.Values, m.Width)
+	if req.Iteration > 0 && req.Consistency.Mode != Eventual {
+		parts = addTicks(m, parts)
+	}
 	var applied atomic.Int32 // parts the server really applied (not duplicates)
 	var clockMu sync.Mutex
 	var clock VClock
@@ -305,6 +341,9 @@ func (r *router) pull(req PullRequest) (Values, error) {
 		p.mergeInto(out.Data, v.Data, m.Width) // parts write disjoint slices of out.Data
 		clockMu.Lock()
 		out.Clock = out.Clock.Max(v.Clock)
+		if v.HasProgress && (!out.HasProgress || v.Progress < out.Progress) {
+			out.Progress, out.HasProgress = v.Progress, true // the least-advanced server bounds staleness
+		}
 		clockMu.Unlock()
 		return nil
 	})
@@ -312,6 +351,22 @@ func (r *router) pull(req PullRequest) (Values, error) {
 		return Values{}, err
 	}
 	return out, nil
+}
+
+// addTicks adds an empty part for every server the push does not touch, so
+// that every server learns the worker finished the iteration (Part C4).
+func addTicks(m OwnershipMap, parts []*part) []*part {
+	has := map[string]bool{}
+	for _, p := range parts {
+		has[p.addr] = true
+	}
+	for _, e := range m.Entries {
+		if !has[e.Addr] {
+			has[e.Addr] = true
+			parts = append(parts, &part{addr: e.Addr})
+		}
+	}
+	return parts
 }
 
 func (r *router) setUpdater(rule UpdateRule) error {

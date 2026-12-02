@@ -127,7 +127,13 @@ func (w *worker) run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		// Staleness = current iteration minus the iteration of the freshest data
+		// every worker is known to be included in. Prefer the servers' own
+		// progress clock (C4); fall back to the harness's view when absent.
 		staleness := max(0, (t-1)-w.progress.Min())
+		if vals.HasProgress {
+			staleness = max(0, (t-1)-int(vals.Progress))
+		}
 		if w.onPull != nil {
 			w.onPull(t, target, vals.Data)
 		}

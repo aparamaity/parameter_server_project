@@ -76,6 +76,15 @@ func (c *Client) BytesReceived() int64 {
 	return c.conn.received.Load()
 }
 
+// Leave removes this worker from the active set (routed mode), so servers stop
+// waiting for it in sequential and bounded modes.
+func (c *Client) Leave() error {
+	if c.router == nil {
+		return nil
+	}
+	return c.router.callManager("Manager.DeregisterWorker", WorkerArgs{Worker: c.worker})
+}
+
 // Stats returns per-server statistics, including per-range vector clock counts.
 // In routed mode it asks the manager; in direct mode, the one server.
 func (c *Client) Stats() (ClusterStats, error) {
