@@ -27,8 +27,35 @@ import (
 // be applied again by the new owner: a lost-reply fault, Part F) and key caches
 // (a miss simply resends the keys).
 
-// TransferArgs names the range being moved.
-type TransferArgs struct{ Range Range }
+// TransferArgs names the range being moved. NewVersion is the map version the
+// manager will publish afterwards: at TransferFinish the old owner adopts it at
+// once, so a client that still uses the old map learns from the very next
+// reply that its map is stale (Part E3).
+type TransferArgs struct {
+	Range      Range
+	NewVersion uint64
+}
+
+// SeqState is a progress record (a seqSet) on the wire.
+type SeqState struct {
+	Low   uint64
+	Above []uint64
+}
+
+// PendingWork is a sequential barrier's work for the moved keys (Part E3).
+type PendingWork struct {
+	Iter    uint64
+	Arrived []uint32 // workers whose iteration-Iter push already reached the old owner
+	Keys    []uint64 // moved keys with buffered gradients
+	Grads   []float64
+	Touched []TouchWire // per worker, the moved keys it pushed (for the clocks)
+}
+
+// TouchWire records which moved keys a worker pushed in a pending iteration.
+type TouchWire struct {
+	Worker uint32
+	Keys   []uint64
+}
 
 // TransferData carries a snapshot (phase 1) or the changes (phase 2).
 type TransferData struct {
@@ -38,12 +65,24 @@ type TransferData struct {
 	Data    []float64      // key-major, Width values per key
 	Clocks  []ClockSegment // phase 2 only: R's per-range vector clocks
 	Changed int            // phase 2 only: keys changed since the snapshot
+	// Phase 2 only (Part E3): the progress clock and pending barrier work.
+	Progress map[uint32]SeqState
+	Pending  []PendingWork
 }
 
-// FetchArgs asks a (new) owner to take over Range from the server at From.
+// FetchArgs asks a server to take over Range from the server at From.
+//
+// Inherit (a join) also takes over the old owner's progress clock and, for
+// pending barriers, the set of workers that already arrived: those workers do
+// not know the new server yet and will send it nothing for those iterations.
+// A removal must not inherit them: the receiving neighbour is in every
+// worker's map, so the workers still send it their own pushes, and counting
+// them as arrived early would let a barrier complete before their data comes.
 type FetchArgs struct {
-	Range Range
-	From  string
+	Range      Range
+	From       string
+	NewVersion uint64
+	Inherit    bool
 }
 
 // FetchReply reports what moved.
@@ -96,6 +135,8 @@ func (s *Store) TransferBegin(a TransferArgs, reply *TransferData) error {
 // From here on the old owner rejects R with NOT_OWNER.
 func (s *Store) TransferFinish(a TransferArgs, reply *TransferData) error {
 	r := a.Range
+	s.cons.mu.Lock() // lock order: consistency state, then data
+	defer s.cons.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	idx := -1
@@ -116,6 +157,10 @@ func (s *Store) TransferFinish(a TransferArgs, reply *TransferData) error {
 		}
 	}
 	reply.Clocks = s.clocks.segmentsIn(r)
+	reply.Progress, reply.Pending = s.handOverConsistencyLocked(r)
+	if a.NewVersion > s.version {
+		s.version = a.NewVersion // tell stale clients at once (Part E3)
+	}
 	// Relinquish R: from now on checkOwned rejects it.
 	s.owned = subtractRange(s.owned, r)
 	for k := range s.weights {
@@ -144,7 +189,7 @@ func (s *Store) Fetch(a FetchArgs, reply *FetchReply) error {
 	}
 	defer c.Close()
 	var snap, changes TransferData
-	if err := c.Call("ParameterServer.TransferBegin", TransferArgs{Range: a.Range}, &snap); err != nil {
+	if err := c.Call("ParameterServer.TransferBegin", TransferArgs{Range: a.Range, NewVersion: a.NewVersion}, &snap); err != nil {
 		return classify(err)
 	}
 	if snap.Width != width {
@@ -153,11 +198,12 @@ func (s *Store) Fetch(a FetchArgs, reply *FetchReply) error {
 	if fetchPause != nil {
 		fetchPause()
 	}
-	if err := c.Call("ParameterServer.TransferFinish", TransferArgs{Range: a.Range}, &changes); err != nil {
+	if err := c.Call("ParameterServer.TransferFinish", TransferArgs{Range: a.Range, NewVersion: a.NewVersion}, &changes); err != nil {
 		return classify(err)
 	}
+	s.cons.mu.Lock() // lock order: consistency state, then data
+	defer s.cons.mu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, d := range []TransferData{snap, changes} { // the changes overwrite the snapshot
 		for i, k := range d.Keys {
 			s.weights[k] = append([]float64(nil), d.Data[i*width:(i+1)*width]...)
@@ -167,8 +213,107 @@ func (s *Store) Fetch(a FetchArgs, reply *FetchReply) error {
 		s.clocks.set(sg.Range, sg.Clock)
 	}
 	s.owned = mergeRanges(append(s.owned, a.Range))
+	s.installConsistencyLocked(changes, a.Inherit, width)
+	s.mu.Unlock()
+	s.tryBarriersLocked() // takes s.mu itself
+	s.cons.cond.Broadcast()
 	reply.SnapshotKeys, reply.ChangedKeys = len(snap.Keys), changes.Changed
 	return nil
+}
+
+// handOverConsistencyLocked extracts the progress clock and the pending
+// barrier work for the moved range r. The moved gradients leave this server's
+// barriers. Called with cons.mu and mu held.
+func (s *Store) handOverConsistencyLocked(r Range) (map[uint32]SeqState, []PendingWork) {
+	c := s.cons
+	progress := map[uint32]SeqState{}
+	for w, p := range c.progress {
+		st := SeqState{Low: p.low}
+		for k := range p.above {
+			st.Above = append(st.Above, k)
+		}
+		progress[w] = st
+	}
+	var pending []PendingWork
+	for t, b := range c.pending {
+		pw := PendingWork{Iter: t}
+		for w := range b.arrived {
+			pw.Arrived = append(pw.Arrived, w)
+		}
+		for k, g := range b.grads {
+			if r.contains(k) {
+				pw.Keys = append(pw.Keys, k)
+				pw.Grads = append(pw.Grads, g...)
+				delete(b.grads, k)
+			}
+		}
+		for _, tc := range b.touched {
+			var keys []uint64
+			if tc.target.Dense {
+				for k := max(tc.target.Begin, r.Begin); k < min(tc.target.End, r.End); k++ {
+					keys = append(keys, k)
+				}
+			} else {
+				for _, k := range tc.keys {
+					if r.contains(k) {
+						keys = append(keys, k)
+					}
+				}
+			}
+			if len(keys) > 0 {
+				pw.Touched = append(pw.Touched, TouchWire{Worker: tc.worker, Keys: keys})
+			}
+		}
+		pending = append(pending, pw)
+	}
+	return progress, pending
+}
+
+// installConsistencyLocked merges handed-over consistency state (see FetchArgs
+// for when arrivals and progress are inherited). Called with cons.mu and mu held.
+func (s *Store) installConsistencyLocked(d TransferData, inherit bool, width int) {
+	c := s.cons
+	if inherit {
+		for w, st := range d.Progress {
+			p := c.progress[w]
+			if p == nil {
+				if _, member := c.start[w]; !member {
+					continue // the worker has left
+				}
+				p = &seqSet{}
+				c.progress[w] = p
+			}
+			p.raise(st.Low)
+			for _, k := range st.Above {
+				p.add(k)
+			}
+		}
+	}
+	for _, pw := range d.Pending {
+		b := c.pending[pw.Iter]
+		if b == nil {
+			b = &barrier{arrived: map[uint32]bool{}, grads: map[uint64][]float64{}, done: make(chan struct{})}
+			c.pending[pw.Iter] = b
+		}
+		for i, k := range pw.Keys {
+			g := b.grads[k]
+			if g == nil {
+				g = make([]float64, width)
+				b.grads[k] = g
+			}
+			for j := range g {
+				g[j] += pw.Grads[i*width+j]
+			}
+		}
+		for _, tw := range pw.Touched {
+			b.touched = append(b.touched, touch{worker: tw.Worker, target: Target{Keys: tw.Keys}, keys: tw.Keys})
+		}
+		if inherit {
+			for _, w := range pw.Arrived {
+				b.arrived[w] = true
+			}
+		}
+	}
 }
 
 // subtractRange removes r from a sorted, merged list of ranges.

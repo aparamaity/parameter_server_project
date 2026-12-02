@@ -194,6 +194,21 @@ Servers can join and leave while workers keep training.
   fetched by a neighbouring server the same way, then the map is published
   without it.
 - One change at a time; no acknowledged push is lost (tested under load).
+- Consistency across a join (sequential and bounded modes): the transfer also
+  hands over the progress clock and pending barrier work for the range, and the
+  old owner adopts the new map version at once. Clients learn from replies that
+  their map is stale and refresh it. Each client then sends a catch-up tick
+  ("I have finished every iteration up to t") to a server for the iterations
+  before its pushes started including that server, where t only counts pushes
+  that have all completed. A server that a re-routed part left behind gets a
+  tick too. Sequential pushes check ownership and join the barrier atomically,
+  so a transfer cannot strand their gradients. The X1 oracle stays exact across
+  joins mid-run (stress-tested: 50 repeated runs under load).
+- Known limitation: graceful removal is exactly-once in every mode, but in
+  sequential and bounded modes a barrier at the receiving neighbour can complete
+  before a stale worker's re-routed part arrives (it then applies late). Fixing
+  it needs the client's map version in each request so the neighbour counts
+  only complete arrivals.
 - Not moved with a range: task-id records (a retried push whose first reply
   was lost during a move could apply twice: a fault-tolerance case, Part F)
   and key caches (a miss resends the keys).

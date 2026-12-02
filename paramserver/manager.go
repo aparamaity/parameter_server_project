@@ -155,9 +155,12 @@ func (m *Manager) join(id uint32) {
 	mid := e.Range.Begin + size/2
 	r := Range{mid, e.Range.End}
 	var rep FetchReply
-	if err := m.callServerReply(id, "ParameterServer.Fetch", FetchArgs{Range: r, From: e.Addr}, &rep); err != nil {
+	if err := m.callServerReply(id, "ParameterServer.Fetch", FetchArgs{Range: r, From: e.Addr, NewVersion: cur.Version + 1, Inherit: true}, &rep); err != nil {
 		log.Printf("manager: join of server %d failed (fetch [%d, %d) from server %d): %v", id, r.Begin, r.End, e.Server, err)
 		return
+	}
+	if joinPublishDelay > 0 {
+		time.Sleep(joinPublishDelay) // test hook: widen the window before the map is published
 	}
 	m.mu.Lock()
 	addr := m.servers[id].Addr
@@ -171,6 +174,10 @@ func (m *Manager) join(id uint32) {
 	log.Printf("manager: server %d joined with [%d, %d) from server %d (%d keys copied, %d changed during the copy); map version %d",
 		id, r.Begin, r.End, e.Server, rep.SnapshotKeys, rep.ChangedKeys, next.Version)
 }
+
+// joinPublishDelay is a test hook: a pause between a join's transfer and the
+// publication of the new map (0 in production).
+var joinPublishDelay time.Duration
 
 // RemoveServer removes a server gracefully (RPC "Manager.RemoveServer", Part E2):
 // each of its ranges is fetched by a neighbouring server (left if possible) with
@@ -203,7 +210,7 @@ func (m *Manager) RemoveServer(args RemoveArgs, _ *Ack) error {
 		}
 		to := next.Entries[nb]
 		var rep FetchReply
-		if err := m.callServerReply(to.Server, "ParameterServer.Fetch", FetchArgs{Range: e.Range, From: from}, &rep); err != nil {
+		if err := m.callServerReply(to.Server, "ParameterServer.Fetch", FetchArgs{Range: e.Range, From: from, NewVersion: next.Version}, &rep); err != nil {
 			firstErr = fmt.Errorf("moving [%d, %d) to server %d: %w", e.Range.Begin, e.Range.End, to.Server, err)
 			break // publish what has moved so far
 		}

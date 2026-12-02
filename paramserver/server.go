@@ -6,6 +6,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const maxKeys = 1_000_000
@@ -59,6 +60,10 @@ type PushRequest struct {
 	// Part D threshold filter with key caching: bit i set = the i-th key of the
 	// (cached or sent) key list is pushed; Values hold only the kept keys.
 	KeepMask []byte
+	// CatchUp (Part E3): carries no data; it tells this server that the worker
+	// has finished every iteration up to Iteration (sent by a client that
+	// discovers a server it did not contact, after its push completed).
+	CatchUp bool
 }
 type PullRequest struct {
 	Target      Target
@@ -73,10 +78,11 @@ type PullRequest struct {
 // Ack acknowledges a push. Duplicate is true when the server had already
 // applied a push with the same TaskID and therefore did nothing this time.
 type Ack struct {
-	Dropped   int // filled in by a routed client: keys not sent by the threshold filter (Part D)
-	Duplicate bool
-	Retries   int    // filled in by a routed client: rounds retried after NOT_OWNER/UNAVAILABLE
-	Clock     VClock // max clock over the pushed keys after this push (brief 5.2: Ack{clock})
+	MapVersion uint64 // the ownership-map version this server knows (Part E3): a newer one means "refresh"
+	Dropped    int    // filled in by a routed client: keys not sent by the threshold filter (Part D)
+	Duplicate  bool
+	Retries    int    // filled in by a routed client: rounds retried after NOT_OWNER/UNAVAILABLE
+	Clock      VClock // max clock over the pushed keys after this push (brief 5.2: Ack{clock})
 }
 type Values struct {
 	Keys    []uint64
@@ -92,6 +98,8 @@ type Values struct {
 	// Part D: with a packed precision, the values are in Packed and Data is empty.
 	Precision Precision
 	Packed    []byte
+	// MapVersion is the ownership-map version this server knows (Part E3).
+	MapVersion uint64
 }
 
 // Store serializes pushes so concurrent read-modify-write operations cannot
@@ -266,6 +274,11 @@ func (s *Store) SetUpdater(rule UpdateRule, reply *Ack) error {
 }
 
 func (s *Store) Push(req PushRequest, reply *Ack) error {
+	defer func() { reply.MapVersion = s.mapVersion() }()
+	if req.CatchUp { // Part E3: progress information only
+		s.catchUp(req.Task.Worker, req.Iteration)
+		return nil
+	}
 	if err := s.resolveKeys(&req); err != nil {
 		return err
 	}
@@ -300,13 +313,27 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 			return errorf(CodeInvalidArgument, "non-finite gradient")
 		}
 	}
+	// Sequential pushes hold the consistency lock from the ownership check to the
+	// barrier insertion (lock order: consistency state, then data), so a range
+	// transfer cannot run in between and leave this push's gradients behind on
+	// a server that no longer owns the keys (Part E3).
+	sequential := req.Consistency.Mode == Sequential && req.Iteration > 0
+	if sequential {
+		s.cons.mu.Lock()
+	}
+	unlock := func() {
+		s.mu.Unlock()
+		if sequential {
+			s.cons.mu.Unlock()
+		}
+	}
 	s.mu.Lock()
 	if len(req.Values)%s.width != 0 || len(req.Values)/s.width != len(keys) {
-		s.mu.Unlock()
+		unlock()
 		return errorf(CodeInvalidArgument, "got %d values for %d keys of width %d", len(req.Values), len(keys), s.width)
 	}
 	if err := s.checkOwned(req.Target, keys); err != nil {
-		s.mu.Unlock()
+		unlock()
 		return err // rejected before anything is applied or recorded
 	}
 	if req.Task.Seq != 0 {
@@ -318,16 +345,22 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 		if set.has(req.Task.Seq) {
 			reply.Duplicate = true // already applied: acknowledge without applying again
 			reply.Clock = s.clocks.maxOver(req.Target, keys)
-			s.mu.Unlock()
+			unlock()
 			return nil
 		}
 		set.add(req.Task.Seq)
 	}
-	if req.Consistency.Mode == Sequential && req.Iteration > 0 {
+	if sequential {
 		// C4: buffer in iteration t's barrier; acknowledge once it is applied.
+		done := s.arriveSequentialLocked(req, keys)
 		s.mu.Unlock()
-		if err := s.arriveSequential(req, keys); err != nil {
-			return err
+		s.tryBarriersLocked() // takes s.mu itself
+		s.cons.cond.Broadcast()
+		s.cons.mu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(waitLimit):
+			return errorf(CodeTimeout, "iteration %d barrier not complete after %v (the push stays buffered)", req.Iteration, waitLimit)
 		}
 		s.mu.RLock()
 		reply.Clock = s.clocks.maxOver(req.Target, keys)
@@ -377,6 +410,23 @@ type seqSet struct {
 
 func (s *seqSet) has(n uint64) bool { return n <= s.low || s.above[n] }
 
+// raise marks every number up to n as present.
+func (s *seqSet) raise(n uint64) {
+	if n <= s.low {
+		return
+	}
+	s.low = n
+	for k := range s.above {
+		if k <= n {
+			delete(s.above, k)
+		}
+	}
+	for s.above[s.low+1] {
+		delete(s.above, s.low+1)
+		s.low++
+	}
+}
+
 func (s *seqSet) add(n uint64) {
 	if s.above == nil {
 		s.above = map[uint64]bool{}
@@ -388,7 +438,15 @@ func (s *seqSet) add(n uint64) {
 	}
 }
 
+// mapVersion is the ownership-map version this server knows.
+func (s *Store) mapVersion() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.version
+}
+
 func (s *Store) Pull(req PullRequest, reply *Values) error {
+	defer func() { reply.MapVersion = s.mapVersion() }()
 	keys, err := req.Target.expand()
 	if err != nil {
 		return err

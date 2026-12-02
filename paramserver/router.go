@@ -56,6 +56,15 @@ type router struct {
 	counters []*countingConn // every connection ever opened, for byte totals
 
 	refreshMu sync.Mutex // one map refresh at a time
+
+	// Part E3 catch-up state (guarded by cuMu): which of this worker's pushes
+	// have completed, and from which iteration on each server is ticked by
+	// every push (the first push split with a map containing it).
+	cuMu   sync.Mutex
+	cuCons Consistency
+	cuDone seqSet            // completed pushes; cuDone.low = all pushes up to it completed
+	cuFrom map[string]uint64 // server -> first iteration split with a map containing it
+	cuSent map[string]uint64 // server -> highest catch-up sent
 }
 
 type serverConn struct {
@@ -219,7 +228,7 @@ func (r *router) call(addr, method string, args, reply any) error {
 // fact applied. A part re-split after NOT_OWNER gets fresh numbers; that is safe
 // because a NOT_OWNER rejection applies nothing (Store.checkOwned runs under the
 // update lock).
-func (r *router) do(m OwnershipMap, parts []*part, width int, isPush bool, fn func(*part) error) (retries int, err error) {
+func (r *router) do(m OwnershipMap, parts []*part, width int, isPush, ticks bool, fn func(*part) error) (retries int, err error) {
 	if isPush {
 		for _, p := range parts {
 			p.seq = r.seq.Add(1)
@@ -263,6 +272,11 @@ func (r *router) do(m OwnershipMap, parts []*part, width int, isPush bool, fn fu
 			if len(subs) == 0 && p.n == 0 {
 				subs = []*part{p} // an empty "tick" part: resend it to the same server
 			}
+			if ticks && p.n > 0 && !hasAddr(subs, p.addr) {
+				// Part E3: every key of this part moved to another server, so this
+				// server would never hear from us for this iteration: tick it.
+				subs = append(subs, &part{addr: p.addr})
+			}
 			if len(subs) == 1 && subs[0].addr == p.addr {
 				subs[0].seq = p.seq // same keys, same server: same task id
 			} else if isPush {
@@ -302,12 +316,24 @@ func (r *router) push(req PushRequest) (Ack, error) {
 	parts := m.split(req.Target, req.Values, m.Width)
 	if req.Iteration > 0 && req.Consistency.Mode != Eventual {
 		parts = addTicks(m, parts)
+		r.cuMu.Lock()
+		if r.cuFrom == nil {
+			r.cuFrom, r.cuSent = map[string]uint64{}, map[string]uint64{}
+		}
+		r.cuCons = req.Consistency
+		for _, e := range m.Entries { // this push and every later one tick these servers
+			if f := r.cuFrom[e.Addr]; f == 0 || req.Iteration < f {
+				r.cuFrom[e.Addr] = req.Iteration
+			}
+		}
+		r.cuMu.Unlock()
 	}
 	var applied atomic.Int32 // parts the server really applied (not duplicates)
 	var clockMu sync.Mutex
 	var clock VClock
 	var dropped atomic.Int64
-	retries, err := r.do(m, parts, m.Width, true, func(p *part) error {
+	var newest uint64 // highest map version any server reported
+	retries, err := r.do(m, parts, m.Width, true, req.Iteration > 0 && req.Consistency.Mode != Eventual, func(p *part) error {
 		var a Ack
 		sub := PushRequest{Target: p.target, Values: p.values, Task: TaskID{Worker: r.worker, Seq: p.seq},
 			Iteration: req.Iteration, Consistency: req.Consistency}
@@ -327,11 +353,67 @@ func (r *router) push(req PushRequest) (Ack, error) {
 		}
 		clockMu.Lock()
 		clock = clock.Max(a.Clock)
+		newest = max(newest, a.MapVersion)
 		clockMu.Unlock()
 		return nil
 	})
+	if err == nil && req.Iteration > 0 && req.Consistency.Mode != Eventual {
+		r.cuMu.Lock()
+		r.cuDone.add(req.Iteration)
+		r.cuMu.Unlock()
+		r.catchUp(newest)
+	}
 	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries, Clock: clock,
 		Dropped: int(dropped.Load())}, err
+}
+
+// catchUp (Part E3) refreshes the map if a server reported a newer version,
+// then tells servers that joined meanwhile which iterations this worker has
+// finished. Without it, a new server would wait for this worker in a barrier or
+// a bounded pull although the worker had nothing to send it.
+//
+// A server S is ticked by every push from iteration cuFrom[S] on (those pushes
+// were split with a map containing S), so it only needs to hear about earlier
+// iterations: catch-up(min(done, cuFrom[S]-1)), where done is the highest t with
+// every push up to t completed (including parts re-routed to S). A server no
+// push has been split for yet gets catch-up(done). Pushes can complete out of
+// order in bounded mode, which is why "done" must be contiguous.
+func (r *router) catchUp(newest uint64) {
+	if newest > r.snapshot().Version {
+		deadline := time.Now().Add(2 * time.Second)
+		for r.snapshot().Version < newest && time.Now().Before(deadline) {
+			r.refresh(r.snapshot().Version)
+			if r.snapshot().Version < newest {
+				time.Sleep(5 * time.Millisecond) // the manager publishes right after the transfer
+			}
+		}
+	}
+	m := r.snapshot()
+	type send struct {
+		addr string
+		iter uint64
+	}
+	var sends []send
+	r.cuMu.Lock()
+	done, cons := r.cuDone.low, r.cuCons
+	if done > 0 && cons.Mode != Eventual {
+		for _, e := range m.Entries {
+			target := done
+			if f := r.cuFrom[e.Addr]; f != 0 {
+				target = min(done, f-1)
+			}
+			if target > r.cuSent[e.Addr] {
+				r.cuSent[e.Addr] = target
+				sends = append(sends, send{e.Addr, target})
+			}
+		}
+	}
+	r.cuMu.Unlock()
+	for _, sd := range sends {
+		var a Ack
+		_ = r.call(sd.addr, "ParameterServer.Push", PushRequest{Task: TaskID{Worker: r.worker}, Iteration: sd.iter,
+			Consistency: cons, CatchUp: true}, &a)
+	}
 }
 
 func (r *router) pull(req PullRequest) (Values, error) {
@@ -351,7 +433,8 @@ func (r *router) pull(req PullRequest) (Values, error) {
 	}
 	parts := m.split(req.Target, nil, m.Width)
 	var clockMu sync.Mutex
-	out.Retries, err = r.do(m, parts, m.Width, false, func(p *part) error {
+	var newest uint64
+	out.Retries, err = r.do(m, parts, m.Width, false, false, func(p *part) error {
 		var v Values
 		sub := PullRequest{Target: p.target, Worker: r.worker, Iteration: req.Iteration, Consistency: req.Consistency,
 			Precision: r.precision}
@@ -373,6 +456,7 @@ func (r *router) pull(req PullRequest) (Values, error) {
 		}
 		p.mergeInto(out.Data, v.Data, m.Width) // parts write disjoint slices of out.Data
 		clockMu.Lock()
+		newest = max(newest, v.MapVersion)
 		out.Clock = out.Clock.Max(v.Clock)
 		if v.HasProgress && (!out.HasProgress || v.Progress < out.Progress) {
 			out.Progress, out.HasProgress = v.Progress, true // the least-advanced server bounds staleness
@@ -382,6 +466,9 @@ func (r *router) pull(req PullRequest) (Values, error) {
 	})
 	if err != nil {
 		return Values{}, err
+	}
+	if newest > m.Version || r.snapshot().Version > m.Version {
+		r.catchUp(newest) // the map changed: tell new servers about the last push
 	}
 	return out, nil
 }
@@ -400,6 +487,15 @@ func (r *router) sendPush(addr string, sub PushRequest, a *Ack) error {
 		sub.Target.Keys = keys // keep KeySig so the server caches the list again
 	}
 	return r.call(addr, "ParameterServer.Push", sub, a)
+}
+
+func hasAddr(parts []*part, addr string) bool {
+	for _, p := range parts {
+		if p.addr == addr {
+			return true
+		}
+	}
+	return false
 }
 
 // addTicks adds an empty part for every server the push does not touch, so

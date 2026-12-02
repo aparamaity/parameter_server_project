@@ -60,10 +60,12 @@ type consState struct {
 	start    map[uint32]uint64 // active workers -> first iteration
 	progress map[uint32]*seqSet
 	pending  map[uint64]*barrier // sequential barriers by iteration
+	caught   map[uint32]uint64   // Part E3: catch-up iterations not yet applied to progress (see catchUp)
 }
 
 func newConsState() *consState {
-	c := &consState{start: map[uint32]uint64{}, progress: map[uint32]*seqSet{}, pending: map[uint64]*barrier{}}
+	c := &consState{start: map[uint32]uint64{}, progress: map[uint32]*seqSet{}, pending: map[uint64]*barrier{},
+		caught: map[uint32]uint64{}}
 	c.cond = sync.NewCond(&c.mu)
 	return c
 }
@@ -152,6 +154,56 @@ func (c *consState) completeLocked(worker uint32, t uint64) {
 	}
 }
 
+// catchUp records that worker has finished every iteration up to t (Part E3):
+// it counts as arrived in pending barriers up to t, and its progress is raised
+// once those barriers have been applied (applyCatchUpsLocked).
+// The client sends it only after its push for t completed everywhere, including
+// any parts re-routed here, so all of its data for iterations <= t has already
+// reached this server: it is safe to count it as arrived and progressed.
+func (s *Store) catchUp(worker uint32, t uint64) {
+	c := s.cons
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if t > c.caught[worker] {
+		c.caught[worker] = t
+	}
+	for it, b := range c.pending {
+		if it <= t {
+			b.arrived[worker] = true
+		}
+	}
+	s.tryBarriersLocked() // also applies the catch-up to progress, as far as is safe
+	c.cond.Broadcast()
+}
+
+// applyCatchUpsLocked raises each caught-up worker's progress, but never past
+// an iteration whose barrier here is still unapplied: progress means "this
+// worker's updates up to t are applied here", and a pull trusts it. The rest is
+// applied as those barriers complete. Called with cons.mu held.
+func (c *consState) applyCatchUpsLocked() {
+	if len(c.caught) == 0 {
+		return
+	}
+	lowest, any := uint64(0), false
+	for it := range c.pending {
+		if !any || it < lowest {
+			lowest, any = it, true
+		}
+	}
+	for w, t := range c.caught {
+		limit := t
+		if any && lowest <= t {
+			limit = lowest - 1
+		}
+		if p := c.progress[w]; p != nil {
+			p.raise(limit)
+		}
+		if limit == t {
+			delete(c.caught, w)
+		}
+	}
+}
+
 // markApplied is called after an immediately-applied push (eventual/bounded).
 func (s *Store) markApplied(worker uint32, t uint64) {
 	c := s.cons
@@ -162,23 +214,22 @@ func (s *Store) markApplied(worker uint32, t uint64) {
 	c.mu.Unlock()
 }
 
-// arriveSequential adds a push to iteration t's barrier and blocks until that
-// barrier has been applied. Called without s.mu held.
-func (s *Store) arriveSequential(req PushRequest, keys []uint64) error {
+// arriveSequentialLocked adds a push to iteration t's barrier and returns a
+// channel closed once that barrier has been applied. Called with cons.mu and
+// s.mu held (the caller then runs tryBarriersLocked and waits).
+func (s *Store) arriveSequentialLocked(req PushRequest, keys []uint64) <-chan struct{} {
 	c := s.cons
 	t, w := req.Iteration, req.Task.Worker
-	c.mu.Lock()
 	st, member := c.start[w]
 	if !member || len(c.start) == 0 || c.progress[w].has(t) || t < st {
 		// Not part of a barrier (no membership, or this iteration is already
 		// complete for w): apply immediately, like a bounded/eventual push.
-		c.mu.Unlock()
-		s.mu.Lock()
 		s.applyLocked(keys, req.Values)
 		s.recordClockLocked(req.Target, keys, w, t)
-		s.mu.Unlock()
-		s.markApplied(w, t)
-		return nil
+		c.completeLocked(w, t)
+		closed := make(chan struct{})
+		close(closed)
+		return closed
 	}
 	b := c.pending[t]
 	if b == nil {
@@ -186,30 +237,18 @@ func (s *Store) arriveSequential(req PushRequest, keys []uint64) error {
 		c.pending[t] = b
 	}
 	b.arrived[w] = true
-	s.mu.RLock()
-	width := s.width
-	s.mu.RUnlock()
 	for i, k := range keys {
 		g := b.grads[k]
 		if g == nil {
-			g = make([]float64, width)
+			g = make([]float64, s.width)
 			b.grads[k] = g
 		}
 		for j := range g {
-			g[j] += req.Values[i*width+j]
+			g[j] += req.Values[i*s.width+j]
 		}
 	}
 	b.touched = append(b.touched, touch{worker: w, target: req.Target, keys: keys})
-	s.tryBarriersLocked()
-	done := b.done
-	c.mu.Unlock()
-
-	select {
-	case <-done:
-		return nil
-	case <-time.After(waitLimit):
-		return errorf(CodeTimeout, "iteration %d barrier not complete after %v (the push stays buffered)", t, waitLimit)
-	}
+	return b.done
 }
 
 // tryBarriersLocked applies every pending barrier that is complete, oldest
@@ -223,14 +262,16 @@ func (s *Store) tryBarriersLocked() {
 		ts = append(ts, t)
 	}
 	sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+	defer c.applyCatchUpsLocked() // progress may advance as barriers complete
+loop:
 	for _, t := range ts {
 		b := c.pending[t]
 		if !c.satisfiedLocked(t - 1) {
-			return
+			break
 		}
 		for w, st := range c.start {
 			if st <= t && !b.arrived[w] && !c.progress[w].has(t) {
-				return // still waiting for w's push of iteration t
+				break loop // still waiting for w's push of iteration t
 			}
 		}
 		s.mu.Lock()

@@ -168,16 +168,16 @@ func TestTransferErrors(t *testing.T) {
 		s0 = lc.Stores[1]
 	}
 	var d TransferData
-	if err := s0.TransferBegin(TransferArgs{Range{own0.End, own0.End + 10}}, &d); CodeOf(err) != CodeNotOwner {
+	if err := s0.TransferBegin(TransferArgs{Range: Range{own0.End, own0.End + 10}}, &d); CodeOf(err) != CodeNotOwner {
 		t.Fatalf("begin on a range not owned: %v", err)
 	}
-	if err := s0.TransferFinish(TransferArgs{Range{own0.Begin, own0.Begin + 10}}, &d); CodeOf(err) != CodeInvalidArgument {
+	if err := s0.TransferFinish(TransferArgs{Range: Range{own0.Begin, own0.Begin + 10}}, &d); CodeOf(err) != CodeInvalidArgument {
 		t.Fatalf("finish without begin: %v", err)
 	}
-	if err := s0.TransferBegin(TransferArgs{Range{own0.Begin, own0.Begin + 10}}, &d); err != nil {
+	if err := s0.TransferBegin(TransferArgs{Range: Range{own0.Begin, own0.Begin + 10}}, &d); err != nil {
 		t.Fatal(err)
 	}
-	if err := s0.TransferBegin(TransferArgs{Range{own0.Begin + 5, own0.Begin + 20}}, &d); CodeOf(err) != CodeInvalidArgument {
+	if err := s0.TransferBegin(TransferArgs{Range: Range{own0.Begin + 5, own0.Begin + 20}}, &d); CodeOf(err) != CodeInvalidArgument {
 		t.Fatalf("overlapping begin: %v", err)
 	}
 	standalone, _ := NewStore(1, 1)
