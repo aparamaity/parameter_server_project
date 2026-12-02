@@ -30,6 +30,8 @@ type ConnectOptions struct {
 	// KeyCache (Part D): pulls send each sparse part's keys with a signature and
 	// ask the server not to echo them; pushes then send only the signature.
 	KeyCache bool
+	// Precision (Part D): how pushed gradients and pulled values travel.
+	Precision Precision
 }
 
 // router hides where keys live (brief C1): it caches the ownership map, splits
@@ -41,6 +43,7 @@ type router struct {
 	seq         *atomic.Uint64
 	rewrite     func(string) string
 	keyCache    bool
+	precision   Precision
 
 	mu       sync.Mutex
 	m        OwnershipMap
@@ -69,7 +72,7 @@ func Connect(managerAddr string, worker uint32, opts ...ConnectOptions) (*Client
 	}
 	c := &Client{worker: worker}
 	r := &router{managerAddr: managerAddr, worker: worker, seq: &c.seq, rewrite: o.RewriteAddr, conns: map[string]*serverConn{},
-		keyCache: o.KeyCache}
+		keyCache: o.KeyCache, precision: o.Precision}
 	deadline := time.Now().Add(o.ReadyTimeout)
 	for {
 		err := r.fetchMap()
@@ -303,6 +306,9 @@ func (r *router) push(req PushRequest) (Ack, error) {
 		var a Ack
 		sub := PushRequest{Target: p.target, Values: p.values, Task: TaskID{Worker: r.worker, Seq: p.seq},
 			Iteration: req.Iteration, Consistency: req.Consistency}
+		if r.precision != PrecisionF64 {
+			sub.Precision, sub.Packed, sub.Values = r.precision, packValues(p.values, r.precision), nil
+		}
 		if err := r.sendPush(p.addr, sub, &a); err != nil {
 			return err
 		}
@@ -336,12 +342,20 @@ func (r *router) pull(req PullRequest) (Values, error) {
 	var clockMu sync.Mutex
 	out.Retries, err = r.do(m, parts, m.Width, false, func(p *part) error {
 		var v Values
-		sub := PullRequest{Target: p.target, Worker: r.worker, Iteration: req.Iteration, Consistency: req.Consistency}
+		sub := PullRequest{Target: p.target, Worker: r.worker, Iteration: req.Iteration, Consistency: req.Consistency,
+			Precision: r.precision}
 		if r.keyCache && !p.target.Dense && len(p.target.Keys) > 0 {
 			sub.KeySig, sub.NoEcho = keySig(p.target.Keys), true // the client merges by position, not by echoed keys
 		}
 		if err := r.call(p.addr, "ParameterServer.Pull", sub, &v); err != nil {
 			return err
+		}
+		if v.Precision != PrecisionF64 {
+			data, err := unpackValues(v.Packed, v.Precision)
+			if err != nil {
+				return err
+			}
+			v.Data = data
 		}
 		if v.Width != m.Width || len(v.Data) != p.n*m.Width {
 			return errorf(CodeUnknown, "server %s returned %d values of width %d for %d keys", p.addr, len(v.Data), v.Width, p.n)

@@ -182,7 +182,7 @@ All are off by default (the baseline). Enable them per experiment with an
 `optimizations` section in the config, or per client with `ConnectOptions`:
 
 ```json
-"optimizations": { "key_cache": true }
+"optimizations": { "key_cache": true, "precision": "f32" }
 ```
 
 - Key caching (`key_cache`, `ConnectOptions{KeyCache: true}`): a pull sends each
@@ -193,6 +193,15 @@ All are off by default (the baseline). Enable them per experiment with an
   task with the full list. `summary.json` reports `key_cache_hits` and
   `key_cache_misses`. Signatures are 64-bit FNV-1a hashes: a collision would go
   undetected, with probability about n^2 / 2^64 for n cached lists.
+- Precision (`precision`, `ConnectOptions{Precision: ...}`): how pushed gradients
+  and pulled values travel. Servers always store and update in float64.
+  - `f64` (default): gob `[]float64`. gob writes each float as a
+    variable-length number, so 0.0 costs 1 byte and random values up to 9.
+  - `f64packed`: raw 8-byte floats; bit-exact. Separates gob's encoding cost
+    from precision. It can be *larger* than `f64` when many values are 0.
+  - `f32`: raw 4-byte floats; each value is rounded (relative error <= 2^-24),
+    so the X1 oracle no longer matches to 1e-12 (about 3e-8 in our test).
+    Values outside float32's range become infinite and are rejected.
 
 ## API and semantics
 

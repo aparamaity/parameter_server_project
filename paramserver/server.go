@@ -52,14 +52,19 @@ type PushRequest struct {
 	// takes the KeyCount keys from its cache for this worker.
 	KeySig   uint64
 	KeyCount uint32
+	// Part D reduced precision: when Precision != PrecisionF64, the values are
+	// in Packed and Values is empty.
+	Precision Precision
+	Packed    []byte
 }
 type PullRequest struct {
 	Target      Target
 	Worker      uint32
 	Iteration   uint64
 	Consistency Consistency
-	KeySig      uint64 // Part D: cache Target.Keys under this signature for later pushes
-	NoEcho      bool   // Part D: the client already has the keys; do not send them back
+	KeySig      uint64    // Part D: cache Target.Keys under this signature for later pushes
+	NoEcho      bool      // Part D: the client already has the keys; do not send them back
+	Precision   Precision // Part D: encoding of the reply's values
 }
 
 // Ack acknowledges a push. Duplicate is true when the server had already
@@ -80,6 +85,9 @@ type Values struct {
 	// HasProgress is false when no worker set is known (standalone use).
 	Progress    uint64
 	HasProgress bool
+	// Part D: with a packed precision, the values are in Packed and Data is empty.
+	Precision Precision
+	Packed    []byte
 }
 
 // Store serializes pushes so concurrent read-modify-write operations cannot
@@ -255,6 +263,13 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 	if err := s.resolveKeys(&req); err != nil {
 		return err
 	}
+	if req.Precision != PrecisionF64 { // Part D: decode, then validate exactly as before
+		vals, err := unpackValues(req.Packed, req.Precision)
+		if err != nil {
+			return err
+		}
+		req.Values, req.Packed = vals, nil
+	}
 	keys, err := req.Target.expand()
 	if err != nil {
 		return err
@@ -386,5 +401,8 @@ func (s *Store) Pull(req PullRequest, reply *Values) error {
 		copy(reply.Data[i*s.width:(i+1)*s.width], s.weights[key])
 	}
 	reply.Clock = s.clocks.maxOver(req.Target, keys)
+	if req.Precision != PrecisionF64 { // Part D: send the values packed
+		reply.Precision, reply.Packed, reply.Data = req.Precision, packValues(reply.Data, req.Precision), nil
+	}
 	return nil
 }

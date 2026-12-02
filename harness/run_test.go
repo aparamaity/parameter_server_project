@@ -213,3 +213,25 @@ func TestFixedGradientsExactlyOnceWithKeyCache(t *testing.T) {
 		}
 	}
 }
+
+// X1 with reduced precision: f64packed must still match the oracle to 1e-12;
+// f32 must not (rounding), but stay close.
+func TestOracleWithPrecisions(t *testing.T) {
+	for _, tc := range []struct {
+		precision string
+		maxErr    float64
+		exact     bool
+	}{{"f64packed", 1e-12, true}, {"f32", 1e-4, false}} {
+		cfg := baseConfig(t)
+		cfg.Optimizations.Precision = tc.precision
+		s, err := Run(context.Background(), cfg, startCluster(t, 2, cfg.Model.NumKeys, 2, 0.1), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := *s.OracleMaxRelError
+		if e > tc.maxErr || (!tc.exact && e < 1e-12) {
+			t.Fatalf("%s: oracle max relative error %g", tc.precision, e)
+		}
+		t.Logf("%s: oracle max relative error %.3g", tc.precision, e)
+	}
+}

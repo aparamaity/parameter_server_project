@@ -8,10 +8,10 @@ import (
 
 // runSparse does `iters` rounds of pull(K) -> push(K, g) with deps=[pull] on
 // random sparse key sets, and returns the final model and bytes sent.
-func runSparse(t *testing.T, keyCache bool, iters int) ([]float64, int64, ClusterStats) {
+func runSparse(t *testing.T, opts ConnectOptions, iters int) ([]float64, int64, ClusterStats) {
 	t.Helper()
 	lc := cluster(t, 3, 3000, 1)
-	c, err := Connect(lc.ManagerAddr, 1, ConnectOptions{KeyCache: keyCache})
+	c, err := Connect(lc.ManagerAddr, 1, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func runSparse(t *testing.T, keyCache bool, iters int) ([]float64, int64, Cluste
 		ks := make([]uint64, len(keys))
 		g := make([]float64, len(keys))
 		for i, k := range keys {
-			ks[i], g[i] = uint64(k), float64(k%7)
+			ks[i], g[i] = uint64(k), float64(k%7)/3 // not exact in float32, so f32 really rounds
 		}
 		hp := c.Pull(Target{Keys: ks})
 		if _, err := hp.Wait(ctx); err != nil {
@@ -53,8 +53,8 @@ func sumStats(st ClusterStats) (hits, misses int64) {
 
 // Key caching must not change the result, and must reduce the bytes on the wire.
 func TestKeyCacheSameModelFewerBytes(t *testing.T) {
-	base, baseBytes, baseStats := runSparse(t, false, 30)
-	opt, optBytes, optStats := runSparse(t, true, 30)
+	base, baseBytes, baseStats := runSparse(t, ConnectOptions{}, 30)
+	opt, optBytes, optStats := runSparse(t, ConnectOptions{KeyCache: true}, 30)
 	if !reflect.DeepEqual(base, opt) {
 		t.Fatal("key caching changed the final model")
 	}

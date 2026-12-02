@@ -30,7 +30,8 @@ type Config struct {
 // OptimizationsConfig selects Part D communication optimisations; all are off
 // by default, which is the baseline.
 type OptimizationsConfig struct {
-	KeyCache bool `json:"key_cache"` // send key-list signatures instead of repeated key lists
+	KeyCache  bool   `json:"key_cache"` // send key-list signatures instead of repeated key lists
+	Precision string `json:"precision"` // value encoding: "f64" (default), "f64packed", "f32"
 }
 
 type ClusterConfig struct {
@@ -170,6 +171,9 @@ func (c *Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("consistency.mode %q must be sequential, bounded or eventual", c.Consistency.Mode)
+	}
+	if _, err := paramserver.ParsePrecision(c.Optimizations.Precision); err != nil {
+		return fmt.Errorf("optimizations.precision: %w", err)
 	}
 	for i, e := range c.Scenario {
 		if (e.At.TimeS == nil) == (e.At.Iteration == nil) {
