@@ -3,6 +3,7 @@ package paramserver
 
 import (
 	"math"
+	"sort"
 	"sync"
 )
 
@@ -58,11 +59,13 @@ type PullRequest struct {
 // applied a push with the same TaskID and therefore did nothing this time.
 type Ack struct {
 	Duplicate bool
+	Retries   int // filled in by a routed client: rounds retried after NOT_OWNER/UNAVAILABLE
 }
 type Values struct {
-	Keys  []uint64
-	Data  []float64
-	Width int
+	Keys    []uint64
+	Data    []float64
+	Width   int
+	Retries int // filled in by a routed client
 }
 
 // Store serializes pushes so concurrent read-modify-write operations cannot
@@ -71,6 +74,11 @@ type Values struct {
 // Invariant: the duplicate check, the update and recording the TaskID happen
 // under one write lock, so a push is applied at most once even if two copies
 // of it arrive concurrently.
+//
+// Invariant (Part C): ownership is checked under the same lock as the update,
+// so a request rejected with NOT_OWNER has changed nothing and is safe to
+// re-route. A store that has never been assigned ranges (standalone mode, no
+// manager) owns every key.
 type Store struct {
 	mu      sync.RWMutex
 	weights map[uint64][]float64
@@ -78,6 +86,88 @@ type Store struct {
 	rule    UpdateRule
 	update  func(w, g float64) float64
 	applied map[uint32]*seqSet // per worker: sequence numbers already applied
+	managed bool               // true once a manager has assigned ranges
+	owned   []Range            // sorted, merged; meaningful only when managed
+	version uint64             // ownership map version of the last assignment
+}
+
+// Assignment is sent by the manager: the ranges this server owns from now on.
+type Assignment struct {
+	Version uint64
+	Ranges  []Range
+	Width   int
+	Rule    UpdateRule
+}
+
+// Assign installs a new ownership assignment (RPC "ParameterServer.Assign").
+// Older versions than the current one are ignored, so a delayed message from
+// the manager can never roll ownership back.
+func (s *Store) Assign(a Assignment, reply *Ack) error {
+	update, err := a.Rule.compile()
+	if err != nil {
+		return err
+	}
+	if a.Width < 1 {
+		return errorf(CodeInvalidArgument, "width must be >= 1, got %d", a.Width)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.managed && a.Version <= s.version {
+		return nil // stale or repeated assignment
+	}
+	if a.Width != s.width {
+		if len(s.weights) > 0 {
+			return errorf(CodeInvalidArgument, "cannot change width from %d to %d: store not empty", s.width, a.Width)
+		}
+		s.width = a.Width
+	}
+	s.rule, s.update = a.Rule, update
+	s.owned = mergeRanges(a.Ranges)
+	s.version, s.managed = a.Version, true
+	return nil
+}
+
+// checkOwned must be called with s.mu held.
+func (s *Store) checkOwned(t Target, keys []uint64) error {
+	if !s.managed {
+		return nil
+	}
+	if t.Dense {
+		if t.Begin == t.End {
+			return nil
+		}
+		for _, r := range s.owned {
+			if r.Begin <= t.Begin && t.End <= r.End {
+				return nil
+			}
+		}
+		return errorf(CodeNotOwner, "range [%d, %d) not owned by this server (map version %d)", t.Begin, t.End, s.version)
+	}
+	for _, k := range keys {
+		i := sort.Search(len(s.owned), func(i int) bool { return s.owned[i].End > k })
+		if i == len(s.owned) || !s.owned[i].contains(k) {
+			return errorf(CodeNotOwner, "key %d not owned by this server (map version %d)", k, s.version)
+		}
+	}
+	return nil
+}
+
+// mergeRanges sorts ranges and joins adjacent or overlapping ones.
+func mergeRanges(rs []Range) []Range {
+	out := append([]Range(nil), rs...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Begin < out[j].Begin })
+	merged := out[:0]
+	for _, r := range out {
+		if r.Begin >= r.End {
+			continue
+		}
+		if n := len(merged); n > 0 && r.Begin <= merged[n-1].End {
+			merged[n-1].End = max(merged[n-1].End, r.End)
+			continue
+		}
+		merged = append(merged, r)
+	}
+	return merged
 }
 
 func NewStore(width int, learningRate float64) (*Store, error) {
@@ -110,9 +200,6 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 	if err != nil {
 		return err
 	}
-	if len(req.Values)%s.width != 0 || len(req.Values)/s.width != len(keys) {
-		return errorf(CodeInvalidArgument, "got %d values for %d keys of width %d", len(req.Values), len(keys), s.width)
-	}
 	for _, v := range req.Values {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return errorf(CodeInvalidArgument, "non-finite gradient")
@@ -120,6 +207,12 @@ func (s *Store) Push(req PushRequest, reply *Ack) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(req.Values)%s.width != 0 || len(req.Values)/s.width != len(keys) {
+		return errorf(CodeInvalidArgument, "got %d values for %d keys of width %d", len(req.Values), len(keys), s.width)
+	}
+	if err := s.checkOwned(req.Target, keys); err != nil {
+		return err // rejected before anything is applied or recorded
+	}
 	if req.Task.Seq != 0 {
 		set := s.applied[req.Task.Worker]
 		if set == nil {
@@ -172,6 +265,9 @@ func (s *Store) Pull(req PullRequest, reply *Values) error {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if err := s.checkOwned(req.Target, keys); err != nil {
+		return err
+	}
 	reply.Keys = append([]uint64(nil), keys...)
 	reply.Width = s.width
 	reply.Data = make([]float64, len(keys)*s.width)

@@ -26,7 +26,7 @@ type runState struct {
 	mu      sync.Mutex
 	workers map[int]*workerHandle
 	clients []*paramserver.Client // every client ever opened, for wire-byte totals
-	proxies map[int]*linkProxy    // per-worker link proxies; nil when no delay_link event exists
+	proxies map[int]*workerLinks  // per-worker link proxies; nil when no delay_link event exists
 	nextID  int
 	errs    []error
 	active  int        // workers still running; guarded by mu
@@ -44,7 +44,7 @@ type workerHandle struct {
 	killed bool
 }
 
-// Run executes one experiment against a parameter server at addr and writes all
+// Run executes one experiment against the cluster whose manager is at addr and writes all
 // metric files into cfg.Output.Dir (unless empty). ctl may be nil, in which case
 // kill_server events are recorded as errors.
 //
@@ -62,12 +62,12 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 	rs.idle = sync.NewCond(&rs.mu)
 	for _, e := range cfg.Scenario {
 		if e.Action == "delay_link" {
-			rs.proxies = map[int]*linkProxy{}
+			rs.proxies = map[int]*workerLinks{}
 		}
 	}
 	defer rs.closeAll()
 
-	observer, err := paramserver.Dial(addr) // the observer is never delayed
+	observer, err := paramserver.Connect(addr, observerID) // the observer is never delayed
 	if err != nil {
 		return nil, fmt.Errorf("observer: %w", err)
 	}
@@ -138,19 +138,16 @@ func (rs *runState) addWorkers(n int) ([]int, error) {
 		}
 		id := rs.nextID
 		rs.nextID++
-		addr := rs.addr
+		var opts paramserver.ConnectOptions
 		if rs.proxies != nil {
-			p, err := newLinkProxy(rs.addr)
-			if err != nil {
-				rs.mu.Unlock()
-				return ids, err
-			}
-			rs.proxies[id] = p
-			addr = p.Addr()
+			links := &workerLinks{proxies: map[string]*linkProxy{}}
+			rs.proxies[id] = links
+			opts.RewriteAddr = links.rewrite
 		}
 		rs.mu.Unlock()
 
-		c, err := paramserver.DialWorker(addr, uint32(id)) // fixed id: task ids never collide between workers
+		// Fixed worker id, so task ids never collide between workers.
+		c, err := paramserver.Connect(rs.addr, uint32(id), opts)
 		if err != nil {
 			return ids, fmt.Errorf("worker %d: %w", id, err)
 		}
@@ -212,17 +209,61 @@ func (rs *runState) setDelay(worker int, ms, jitter int64) error {
 		return fmt.Errorf("link proxies not enabled")
 	}
 	if worker < 0 {
-		for _, p := range rs.proxies {
-			p.SetDelay(ms, jitter)
+		for _, l := range rs.proxies {
+			l.set(ms, jitter)
 		}
 		return nil
 	}
-	p, ok := rs.proxies[worker]
+	l, ok := rs.proxies[worker]
 	if !ok {
 		return fmt.Errorf("no worker %d", worker)
 	}
-	p.SetDelay(ms, jitter)
+	l.set(ms, jitter)
 	return nil
+}
+
+// observerID is the worker id used by the observer client; it never pushes.
+const observerID = 1<<31 - 2
+
+// workerLinks holds one worker's link proxies: one per server it talks to,
+// created on first use. A delay applies to all of them, including proxies
+// created later (the worker may contact a new server after the event).
+type workerLinks struct {
+	mu         sync.Mutex
+	ms, jitter int64
+	proxies    map[string]*linkProxy // by real server address
+}
+
+func (l *workerLinks) rewrite(serverAddr string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if p := l.proxies[serverAddr]; p != nil {
+		return p.Addr()
+	}
+	p, err := newLinkProxy(serverAddr)
+	if err != nil {
+		return serverAddr // cannot open a proxy port: fall back to a direct link
+	}
+	p.SetDelay(l.ms, l.jitter)
+	l.proxies[serverAddr] = p
+	return p.Addr()
+}
+
+func (l *workerLinks) set(ms, jitter int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ms, l.jitter = ms, jitter
+	for _, p := range l.proxies {
+		p.SetDelay(ms, jitter)
+	}
+}
+
+func (l *workerLinks) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, p := range l.proxies {
+		p.Close()
+	}
 }
 
 func (rs *runState) closeAll() {
@@ -231,8 +272,8 @@ func (rs *runState) closeAll() {
 	for _, c := range rs.clients {
 		c.Close()
 	}
-	for _, p := range rs.proxies {
-		p.Close()
+	for _, l := range rs.proxies {
+		l.close()
 	}
 }
 

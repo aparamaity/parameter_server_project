@@ -5,8 +5,6 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"math"
-	"net"
-	"net/rpc"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,32 +12,16 @@ import (
 	"dscoursework/paramserver"
 )
 
-// startServer runs a real TCP parameter server inside the test process.
-func startServer(t *testing.T, width int, rate float64) string {
+// startCluster runs a manager and n servers inside the test process (real TCP,
+// real routing) and returns the manager's address.
+func startCluster(t *testing.T, servers int, numKeys uint64, width int, rate float64) string {
 	t.Helper()
-	store, err := paramserver.NewStore(width, rate)
+	lc, err := paramserver.StartLocalCluster(servers, numKeys, width, paramserver.SGD(rate))
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := rpc.NewServer()
-	if err := srv.RegisterName("ParameterServer", store); err != nil {
-		t.Fatal(err)
-	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { l.Close() })
-	go func() { // like srv.Accept, but without logging when the test closes the listener
-		for {
-			conn, err := l.Accept()
-			if err != nil {
-				return
-			}
-			go srv.ServeConn(conn)
-		}
-	}()
-	return l.Addr().String()
+	t.Cleanup(lc.Close)
+	return lc.ManagerAddr
 }
 
 func baseConfig(t *testing.T) *Config {
@@ -64,13 +46,25 @@ func TestSingleWorkerMatchesOracle(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), nil)
+	s, err := Run(context.Background(), cfg, startCluster(t, 1, 300, 2, 0.1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := math.Pow(1-0.1, 25) * s.InitialDistance
 	if rel := math.Abs(*s.FinalDistance-want) / want; rel > 1e-12 {
 		t.Fatalf("final distance %.15g, oracle %.15g (relative error %.2g)", *s.FinalDistance, want, rel)
+	}
+}
+
+// The same oracle check through routing: 4 servers each own a quarter of the keys.
+func TestSingleWorkerMatchesOracleOnFourServers(t *testing.T) {
+	cfg := baseConfig(t)
+	s, err := Run(context.Background(), cfg, startCluster(t, 4, cfg.Model.NumKeys, 2, 0.1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.OracleMaxRelError == nil || *s.OracleMaxRelError > 1e-12 {
+		t.Fatalf("oracle max relative error %v on 4 servers", s.OracleMaxRelError)
 	}
 }
 
@@ -87,7 +81,7 @@ func TestFixedGradientsExactlyOnce(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	addr := startServer(t, 2, cfg.Model.LearningRate)
+	addr := startCluster(t, 3, cfg.Model.NumKeys, 2, cfg.Model.LearningRate) // 3 servers: pushes are split
 	if _, err := Run(context.Background(), cfg, addr, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +100,7 @@ func TestFixedGradientsExactlyOnce(t *testing.T) {
 			}
 		}
 	}
-	c, err := paramserver.Dial(addr)
+	c, err := paramserver.Connect(addr, 77)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +120,7 @@ func TestMetricFilesWritten(t *testing.T) {
 	cfg := baseConfig(t)
 	cfg.Workers.Count, cfg.Workers.Iterations = 3, 5
 	cfg.Output.ObserverEveryMs = 1
-	s, err := Run(context.Background(), cfg, startServer(t, 2, 0.1), nil)
+	s, err := Run(context.Background(), cfg, startCluster(t, 1, 300, 2, 0.1), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

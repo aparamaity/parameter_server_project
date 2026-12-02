@@ -11,9 +11,14 @@ import (
 	"time"
 )
 
+// Client is the library a worker uses. It works in one of two modes:
+//   - direct (Dial, DialWorker): one connection to one server that owns every key;
+//   - routed (Connect): requests are split across servers by the manager's
+//     ownership map, so the caller never needs to know where keys live.
 type Client struct {
-	rpc    *rpc.Client
-	conn   *countingConn // nil when the client was built around another transport (tests)
+	rpc    *rpc.Client   // direct mode
+	conn   *countingConn // direct mode; nil when built around another transport (tests)
+	router *router       // routed mode
 	worker uint32        // first half of every TaskID
 	seq    atomic.Uint64 // second half: 1, 2, 3, ...
 }
@@ -39,11 +44,21 @@ func DialWorker(address string, worker uint32) (*Client, error) {
 // WorkerID is the worker half of this client's task ids.
 func (c *Client) WorkerID() uint32 { return c.worker }
 
-func (c *Client) Close() error { return c.rpc.Close() }
+func (c *Client) Close() error {
+	if c.router != nil {
+		return c.router.close()
+	}
+	return c.rpc.Close()
+}
 
 // BytesSent and BytesReceived count every byte this client has written to and
-// read from its TCP connection, including gob encoding and RPC headers.
+// read from its server connections, including gob encoding and RPC headers.
+// Traffic to the manager (control plane) is not included.
 func (c *Client) BytesSent() int64 {
+	if c.router != nil {
+		s, _ := c.router.bytes()
+		return s
+	}
 	if c.conn == nil {
 		return 0
 	}
@@ -51,10 +66,22 @@ func (c *Client) BytesSent() int64 {
 }
 
 func (c *Client) BytesReceived() int64 {
+	if c.router != nil {
+		_, r := c.router.bytes()
+		return r
+	}
 	if c.conn == nil {
 		return 0
 	}
 	return c.conn.received.Load()
+}
+
+// Map returns the client's cached ownership map (routed mode only).
+func (c *Client) Map() (OwnershipMap, bool) {
+	if c.router == nil {
+		return OwnershipMap{}, false
+	}
+	return c.router.snapshot(), true
 }
 
 // countingConn wraps a connection and counts bytes in each direction.
@@ -126,7 +153,21 @@ func (t *Task[T]) wait() error {
 	return t.err
 }
 
+// submit runs a direct-mode RPC as a task.
 func submit[T any](c *Client, method string, request any, deps []Waiter) *Task[T] {
+	return run(deps, func() (T, error) {
+		var result T
+		// Only convert real errors: assigning a nil *Error to an error interface
+		// would produce a non-nil interface holding a nil pointer.
+		if err := c.rpc.Call(method, request, &result); err != nil {
+			return result, classify(err)
+		}
+		return result, nil
+	})
+}
+
+// run executes fn as an asynchronous task once all deps have completed.
+func run[T any](deps []Waiter, fn func() (T, error)) *Task[T] {
 	task := &Task[T]{done: make(chan struct{})}
 	// The network send also runs in the goroutine, keeping the caller independent
 	// of socket backpressure. Closing done publishes the result to all waiters.
@@ -140,11 +181,7 @@ func submit[T any](c *Client, method string, request any, deps []Waiter) *Task[T
 				return
 			}
 		}
-		// Only convert real errors: assigning a nil *Error to an error interface
-		// would produce a non-nil interface holding a nil pointer.
-		if err := c.rpc.Call(method, request, &task.result); err != nil {
-			task.err = classify(err)
-		}
+		task.result, task.err = fn()
 	}()
 	return task
 }
@@ -166,7 +203,11 @@ func cloneTarget(t Target) Target {
 func (c *Client) Push(target Target, gradients []float64, opts ...CallOptions) *Task[Ack] {
 	o := firstOpts(opts)
 	req := PushRequest{Target: cloneTarget(target), Values: append([]float64(nil), gradients...),
-		Task: TaskID{Worker: c.worker, Seq: c.seq.Add(1)}, Iteration: o.Iteration, Consistency: o.Consistency}
+		Iteration: o.Iteration, Consistency: o.Consistency}
+	if c.router != nil { // routed: each sub-request gets its own task id (see router.do)
+		return run(o.Deps, func() (Ack, error) { return c.router.push(req) })
+	}
+	req.Task = TaskID{Worker: c.worker, Seq: c.seq.Add(1)}
 	return submit[Ack](c, "ParameterServer.Push", req, o.Deps)
 }
 
@@ -174,10 +215,17 @@ func (c *Client) Push(target Target, gradients []float64, opts ...CallOptions) *
 func (c *Client) Pull(target Target, opts ...CallOptions) *Task[Values] {
 	o := firstOpts(opts)
 	req := PullRequest{Target: cloneTarget(target), Worker: c.worker, Iteration: o.Iteration, Consistency: o.Consistency}
+	if c.router != nil {
+		return run(o.Deps, func() (Values, error) { return c.router.pull(req) })
+	}
 	return submit[Values](c, "ParameterServer.Pull", req, o.Deps)
 }
 
-// SetUpdater registers the server-side update rule used by all later pushes.
+// SetUpdater registers the server-side update rule used by all later pushes
+// (in routed mode, on every server via the manager).
 func (c *Client) SetUpdater(rule UpdateRule) *Task[Ack] {
+	if c.router != nil {
+		return run(nil, func() (Ack, error) { return Ack{}, c.router.setUpdater(rule) })
+	}
 	return submit[Ack](c, "ParameterServer.SetUpdater", rule, nil)
 }

@@ -1,0 +1,349 @@
+package paramserver
+
+import (
+	"net"
+	"net/rpc"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Routing limits. A request that keeps hitting stale maps or unreachable servers
+// gives up after maxAttempts rounds or callTimeout, whichever comes first.
+const (
+	maxAttempts = 12
+	callTimeout = 30 * time.Second
+)
+
+// ConnectOptions tune a routed client. All fields are optional.
+type ConnectOptions struct {
+	// RewriteAddr maps a server address from the ownership map to the address
+	// actually dialled. The harness uses it to insert link-delay proxies.
+	RewriteAddr func(serverAddr string) string
+	// ReadyTimeout bounds how long Connect waits for the cluster to publish a map.
+	ReadyTimeout time.Duration
+}
+
+// router hides where keys live (brief C1): it caches the ownership map, splits
+// each request by owner, sends the parts in parallel, merges the replies in the
+// caller's order, and refreshes the map when a server answers NOT_OWNER.
+type router struct {
+	managerAddr string
+	worker      uint32
+	seq         *atomic.Uint64
+	rewrite     func(string) string
+
+	mu       sync.Mutex
+	m        OwnershipMap
+	mgr      *rpc.Client
+	conns    map[string]*serverConn
+	counters []*countingConn // every connection ever opened, for byte totals
+
+	refreshMu sync.Mutex // one map refresh at a time
+}
+
+type serverConn struct {
+	rpc *rpc.Client
+	cc  *countingConn
+}
+
+// Connect returns a routed client for a cluster run by the manager at
+// managerAddr (brief 5.2: connect(manager_addr, worker_id, opts)). It waits
+// until the manager has published an ownership map.
+func Connect(managerAddr string, worker uint32, opts ...ConnectOptions) (*Client, error) {
+	var o ConnectOptions
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	if o.ReadyTimeout == 0 {
+		o.ReadyTimeout = 10 * time.Second
+	}
+	c := &Client{worker: worker}
+	r := &router{managerAddr: managerAddr, worker: worker, seq: &c.seq, rewrite: o.RewriteAddr, conns: map[string]*serverConn{}}
+	deadline := time.Now().Add(o.ReadyTimeout)
+	for {
+		err := r.fetchMap()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			r.close()
+			return nil, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.router = r
+	return c, nil
+}
+
+func (r *router) snapshot() OwnershipMap {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.m // Entries is replaced on refresh, never modified in place
+}
+
+// fetchMap asks the manager for the current map and installs it if newer.
+func (r *router) fetchMap() error {
+	r.mu.Lock()
+	mgr := r.mgr
+	r.mu.Unlock()
+	if mgr == nil {
+		var err error
+		if mgr, err = rpc.Dial("tcp", r.managerAddr); err != nil {
+			return classify(err)
+		}
+		r.mu.Lock()
+		r.mgr = mgr
+		r.mu.Unlock()
+	}
+	var m OwnershipMap
+	if err := mgr.Call("Manager.GetMap", struct{}{}, &m); err != nil {
+		e := classify(err)
+		if e.Code == CodeUnavailable && e.Err != nil { // connection problem, not "not ready"
+			r.mu.Lock()
+			r.mgr = nil
+			r.mu.Unlock()
+			mgr.Close()
+		}
+		return e
+	}
+	r.mu.Lock()
+	if m.Version > r.m.Version {
+		r.m = m
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+// refresh fetches a new map unless another goroutine already replaced the one
+// this request used (seen), so concurrent NOT_OWNER replies cause one fetch.
+func (r *router) refresh(seen uint64) {
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
+	if r.snapshot().Version > seen {
+		return
+	}
+	_ = r.fetchMap() // on failure the request simply retries with the old map
+}
+
+func (r *router) conn(addr string) (*serverConn, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if sc := r.conns[addr]; sc != nil {
+		return sc, nil
+	}
+	dial := addr
+	if r.rewrite != nil {
+		dial = r.rewrite(addr)
+	}
+	raw, err := net.DialTimeout("tcp", dial, 5*time.Second)
+	if err != nil {
+		return nil, classify(err)
+	}
+	cc := &countingConn{Conn: raw}
+	sc := &serverConn{rpc: rpc.NewClient(cc), cc: cc}
+	r.conns[addr] = sc
+	r.counters = append(r.counters, cc)
+	return sc, nil
+}
+
+// call makes one RPC to one server; a broken connection is dropped so the next
+// attempt redials.
+func (r *router) call(addr, method string, args, reply any) error {
+	sc, err := r.conn(addr)
+	if err != nil {
+		return err
+	}
+	if err := sc.rpc.Call(method, args, reply); err != nil {
+		e := classify(err)
+		if e.Code == CodeUnavailable {
+			r.mu.Lock()
+			if r.conns[addr] == sc {
+				delete(r.conns, addr)
+			}
+			r.mu.Unlock()
+			sc.rpc.Close()
+		}
+		return e
+	}
+	return nil
+}
+
+// do runs fn on every part in parallel and retries the parts that failed with
+// NOT_OWNER or UNAVAILABLE after refreshing the map. Any other error is final.
+//
+// Task ids (push): a retry of an unchanged part to the same server keeps its
+// sequence number, so a duplicate is suppressed if the first attempt was in
+// fact applied. A part re-split after NOT_OWNER gets fresh numbers; that is safe
+// because a NOT_OWNER rejection applies nothing (Store.checkOwned runs under the
+// update lock).
+func (r *router) do(m OwnershipMap, parts []*part, width int, isPush bool, fn func(*part) error) (retries int, err error) {
+	if isPush {
+		for _, p := range parts {
+			p.seq = r.seq.Add(1)
+		}
+	}
+	deadline := time.Now().Add(callTimeout)
+	for attempt := 0; len(parts) > 0; attempt++ {
+		errs := make([]error, len(parts))
+		var wg sync.WaitGroup
+		for i, p := range parts {
+			wg.Add(1)
+			go func() { defer wg.Done(); errs[i] = fn(p) }()
+		}
+		wg.Wait()
+		var failed []*part
+		var last error
+		for i, e := range errs {
+			if e == nil {
+				continue
+			}
+			switch CodeOf(e) {
+			case CodeNotOwner, CodeUnavailable:
+				failed, last = append(failed, parts[i]), e
+			default:
+				return retries, e
+			}
+		}
+		if len(failed) == 0 {
+			return retries, nil
+		}
+		if attempt+1 >= maxAttempts || time.Now().After(deadline) {
+			return retries, last
+		}
+		retries++
+		time.Sleep(min(time.Duration(2<<attempt)*time.Millisecond, 200*time.Millisecond))
+		r.refresh(m.Version)
+		m = r.snapshot()
+		var next []*part
+		for _, p := range failed {
+			subs := m.resplit(p, width)
+			if len(subs) == 1 && subs[0].addr == p.addr {
+				subs[0].seq = p.seq // same keys, same server: same task id
+			} else if isPush {
+				for _, s := range subs {
+					s.seq = r.seq.Add(1)
+				}
+			}
+			next = append(next, subs...)
+		}
+		parts = next
+	}
+	return retries, nil
+}
+
+func targetSize(t Target) (int, error) {
+	if t.Dense {
+		if t.End < t.Begin || t.End-t.Begin > maxKeys || len(t.Keys) != 0 {
+			return 0, errorf(CodeInvalidArgument, "invalid or oversized range [%d, %d)", t.Begin, t.End)
+		}
+		return int(t.End - t.Begin), nil
+	}
+	if t.Begin != 0 || t.End != 0 || len(t.Keys) > maxKeys {
+		return 0, errorf(CodeInvalidArgument, "invalid sparse target")
+	}
+	return len(t.Keys), nil
+}
+
+func (r *router) push(req PushRequest) (Ack, error) {
+	m := r.snapshot()
+	n, err := targetSize(req.Target)
+	if err != nil {
+		return Ack{}, err
+	}
+	if len(req.Values) != n*m.Width {
+		return Ack{}, errorf(CodeInvalidArgument, "got %d values for %d keys of width %d", len(req.Values), n, m.Width)
+	}
+	parts := m.split(req.Target, req.Values, m.Width)
+	var applied atomic.Int32 // parts the server really applied (not duplicates)
+	retries, err := r.do(m, parts, m.Width, true, func(p *part) error {
+		var a Ack
+		sub := PushRequest{Target: p.target, Values: p.values, Task: TaskID{Worker: r.worker, Seq: p.seq},
+			Iteration: req.Iteration, Consistency: req.Consistency}
+		if err := r.call(p.addr, "ParameterServer.Push", sub, &a); err != nil {
+			return err
+		}
+		if !a.Duplicate {
+			applied.Add(1)
+		}
+		return nil
+	})
+	return Ack{Duplicate: len(parts) > 0 && applied.Load() == 0, Retries: retries}, err
+}
+
+func (r *router) pull(req PullRequest) (Values, error) {
+	m := r.snapshot()
+	n, err := targetSize(req.Target)
+	if err != nil {
+		return Values{}, err
+	}
+	out := Values{Width: m.Width, Data: make([]float64, n*m.Width)}
+	if req.Target.Dense {
+		out.Keys = make([]uint64, n)
+		for i := range out.Keys {
+			out.Keys[i] = req.Target.Begin + uint64(i)
+		}
+	} else {
+		out.Keys = append([]uint64(nil), req.Target.Keys...)
+	}
+	parts := m.split(req.Target, nil, m.Width)
+	out.Retries, err = r.do(m, parts, m.Width, false, func(p *part) error {
+		var v Values
+		sub := PullRequest{Target: p.target, Worker: r.worker, Iteration: req.Iteration, Consistency: req.Consistency}
+		if err := r.call(p.addr, "ParameterServer.Pull", sub, &v); err != nil {
+			return err
+		}
+		if v.Width != m.Width || len(v.Data) != p.n*m.Width {
+			return errorf(CodeUnknown, "server %s returned %d values of width %d for %d keys", p.addr, len(v.Data), v.Width, p.n)
+		}
+		p.mergeInto(out.Data, v.Data, m.Width) // parts write disjoint slices of out.Data
+		return nil
+	})
+	if err != nil {
+		return Values{}, err
+	}
+	return out, nil
+}
+
+func (r *router) setUpdater(rule UpdateRule) error {
+	r.mu.Lock()
+	mgr := r.mgr
+	r.mu.Unlock()
+	if mgr == nil {
+		if err := r.fetchMap(); err != nil {
+			return err
+		}
+		r.mu.Lock()
+		mgr = r.mgr
+		r.mu.Unlock()
+	}
+	var ack Ack
+	if err := mgr.Call("Manager.SetUpdater", rule, &ack); err != nil {
+		return classify(err)
+	}
+	return nil
+}
+
+func (r *router) bytes() (sent, received int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, cc := range r.counters {
+		sent += cc.sent.Load()
+		received += cc.received.Load()
+	}
+	return sent, received
+}
+
+func (r *router) close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, sc := range r.conns {
+		sc.rpc.Close()
+	}
+	r.conns = map[string]*serverConn{}
+	if r.mgr != nil {
+		r.mgr.Close()
+		r.mgr = nil
+	}
+	return nil
+}

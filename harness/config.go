@@ -116,6 +116,10 @@ func LoadConfig(path string) (*Config, error) {
 func (c *Config) Validate() error {
 	m, w, a := c.Model, c.Workers, c.Access
 	switch {
+	case c.Cluster.Servers < 1:
+		return fmt.Errorf("cluster.servers must be >= 1")
+	case m.NumKeys < uint64(c.Cluster.Servers):
+		return fmt.Errorf("model.num_keys must be at least cluster.servers")
 	case m.NumKeys == 0:
 		return fmt.Errorf("model.num_keys must be > 0")
 	case m.ValueWidth < 1:

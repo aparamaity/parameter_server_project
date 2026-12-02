@@ -93,7 +93,41 @@ Notes on the metrics:
   uses a 1 s window it stays high just after any event, so we measure from the
   first dip below 0.9·θ_pre to the first sample back at or above it. No dip
   gives 0. `null` means throughput never came back before the run ended.
-- Until Part C only `cluster.servers: 1` is supported.
+- The harness always runs a manager plus `cluster.servers` servers;
+  `-servers N` overrides the config (used by `scripts/x2_scaling.sh`).
+
+## Distributed cluster (Part C)
+
+A manager owns the ownership map; servers register with it and serve only the
+key ranges it assigns; routed clients cache the map and talk to servers directly.
+
+```sh
+sh scripts/build.sh
+./bin/manager -addr 127.0.0.1:8999 -servers 2 -keys 1000000 -width 1 -rate 0.1   # terminal 1
+./bin/server  -addr 127.0.0.1:9001 -manager 127.0.0.1:8999                       # terminal 2
+./bin/server  -addr 127.0.0.1:9002 -manager 127.0.0.1:8999                       # terminal 3
+./bin/harness -config configs/x1_single_worker.json -addr 127.0.0.1:8999          # use that cluster
+sh scripts/x2_scaling.sh 3      # X2: the same workload on 1, 2, 4, 8 servers, 3 runs each
+```
+
+- Partitioning: range partitioning with the table held by the manager. The key
+  space `[0, keys)` is split into equal contiguous ranges, one per server; the
+  last range extends to the maximum key, so every key has exactly one owner.
+- Start-up: the manager waits for `-servers` registrations, tells each server its
+  range, and only then publishes map version 1.
+- `paramserver.Connect(managerAddr, workerID)` returns a routed client with the
+  same Push/Pull/Wait API. A request is split by owner (a dense range becomes
+  one sub-range per overlapping server; sparse keys are grouped by server), the
+  parts are sent in parallel, and the replies are merged back into the caller's
+  key order.
+- A server checks ownership under the same lock as the update, so a request
+  rejected with `NOT_OWNER` changed nothing. The client then refreshes its map
+  from the manager and re-routes only the rejected part (up to 12 rounds).
+  `INVALID_ARGUMENT` is never retried.
+- Each sub-request carries its own task id; an unchanged sub-request resent to
+  the same server keeps its id, so a duplicate is suppressed.
+- A server started without `-manager` owns every key (standalone, as in Part A),
+  so `go run ./cmd/server` + `go run ./cmd/example` still work as before.
 
 ## API and semantics
 
@@ -133,10 +167,11 @@ Notes on the metrics:
 Implemented: default SGD update, configurable learning rate and vector width,
 key lists/ranges, RPC client/server, asynchronous handles, concurrency protection,
 update-rule registration, task dependencies with failure propagation, task ids
-with duplicate suppression, typed errors, and the Part B harness.
+with duplicate suppression, typed errors, the Part B harness, and distribution
+(manager, range partitioning, client routing with map refresh).
 
-Not implemented yet: distribution (manager, partitioning, routing), vector clocks,
-consistency policies (Part C, in progress), communication optimisations (Part D),
-elasticity (Part E), replication and fault tolerance (Part F).
+Not implemented yet: vector clocks and consistency policies (Part C, in
+progress), communication optimisations (Part D), elasticity (Part E),
+replication and fault tolerance (Part F).
 
 

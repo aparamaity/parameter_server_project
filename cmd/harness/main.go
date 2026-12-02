@@ -2,8 +2,9 @@
 //
 //	go run ./cmd/harness -config configs/x1_sequential_dense.json
 //
-// By default it launches the server as a separate process (build it first with
-// scripts/build.sh). With -addr it uses a server that is already running.
+// By default it launches a manager and cluster.servers servers as separate
+// processes (build them first with scripts/build.sh). With -addr it uses a
+// cluster that is already running, given its manager's address.
 package main
 
 import (
@@ -21,8 +22,9 @@ import (
 func main() {
 	configPath := flag.String("config", "", "experiment config (JSON)")
 	binDir := flag.String("bin", "bin", "directory containing the built server binary")
-	addr := flag.String("addr", "", "use an already-running server at this address instead of launching one")
+	addr := flag.String("addr", "", "use an already-running cluster whose manager is at this address instead of launching one")
 	outDir := flag.String("out", "", "override output.dir from the config")
+	servers := flag.Int("servers", 0, "override cluster.servers from the config (for scaling sweeps)")
 	flag.Parse()
 	if *configPath == "" {
 		flag.Usage()
@@ -35,22 +37,21 @@ func main() {
 	if *outDir != "" {
 		cfg.Output.Dir = *outDir
 	}
-	if cfg.Cluster.Servers != 1 {
-		log.Fatalf("cluster.servers = %d: only 1 server is supported until Part C (distribution)", cfg.Cluster.Servers)
+	if *servers > 0 {
+		cfg.Cluster.Servers = *servers
 	}
-
 	target := *addr
 	var ctl harness.Control
 	if target == "" {
-		cluster, err := harness.StartCluster(*binDir, 1, cfg.Model.ValueWidth, cfg.Model.LearningRate,
-			filepath.Join(cfg.Output.Dir, "logs"))
+		cluster, err := harness.StartCluster(*binDir, cfg.Cluster.Servers, cfg.Model.NumKeys, cfg.Model.ValueWidth,
+			cfg.Model.LearningRate, filepath.Join(cfg.Output.Dir, "logs"))
 		if err != nil {
 			log.Fatal(err)
 		}
 		defer cluster.Stop()
-		target, ctl = cluster.Addr(0), cluster
+		target, ctl = cluster.ManagerAddr(), cluster
 	} else {
-		log.Printf("using existing server %s: make sure its -width and -rate match the config; kill_server events are disabled", target)
+		log.Printf("using existing manager %s: make sure its -width and -rate match the config; kill_server events are disabled", target)
 	}
 
 	summary, runErr := harness.Run(context.Background(), cfg, target, ctl)
