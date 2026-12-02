@@ -172,6 +172,10 @@ connect with `ConnectOptions{Register: true}` so that servers know whom to wait 
   detection, which is Part F4), so barriers and bounded pulls do not block forever.
 - Waiting pulls and buffered pushes give up after 2 minutes with `TIMEOUT`.
 
+```sh
+sh scripts/x3_consistency.sh 3   # X3: sequential, bounded tau=1,2,4, eventual; with and without a straggler (configs/x3/)
+```
+
 ## API and semantics
 
 - `Dial(address)` connects to a server; `Close()` closes the connection.
