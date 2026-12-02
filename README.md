@@ -176,6 +176,28 @@ connect with `ConnectOptions{Register: true}` so that servers know whom to wait 
 sh scripts/x3_consistency.sh 3   # X3: sequential, bounded tau=1,2,4, eventual; with and without a straggler (configs/x3/)
 ```
 
+## Elasticity (Part E)
+
+Servers can join and leave while workers keep training.
+
+```sh
+./bin/server -addr 127.0.0.1:9003 -manager 127.0.0.1:8999   # joins a running cluster
+```
+
+- Join: a server that registers after start-up gets the upper half of the
+  range holding the most model keys. It copies the range from the owner in two
+  phases (`ParameterServer.Fetch`): a snapshot while the owner keeps serving,
+  then the keys that changed during the copy; at that moment the owner stops
+  owning the range and later requests get `NOT_OWNER`. Only then does the
+  manager publish the new map. Clients refresh and re-route as in Part C.
+- Graceful removal (`Manager.RemoveServer`): each of the server's ranges is
+  fetched by a neighbouring server the same way, then the map is published
+  without it.
+- One change at a time; no acknowledged push is lost (tested under load).
+- Not moved with a range: task-id records (a retried push whose first reply
+  was lost during a move could apply twice: a fault-tolerance case, Part F)
+  and key caches (a miss resends the keys).
+
 ## Communication optimisations (Part D)
 
 All are off by default (the baseline). Enable them per experiment with an

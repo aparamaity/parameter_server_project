@@ -30,6 +30,7 @@ type Manager struct {
 	workers  map[uint32]uint64 // active workers -> first iteration (Part C4 membership)
 	membersV uint64
 	memberMu sync.Mutex // serialises membership broadcasts, so servers see versions in order
+	changeMu sync.Mutex // serialises server joins and removals (Part E), one ownership change at a time
 }
 
 // WorkerArgs identifies a worker joining (with its first iteration) or leaving.
@@ -39,10 +40,14 @@ type WorkerArgs struct {
 }
 
 type serverInfo struct {
-	ID   uint32
-	Addr string
-	rpc  *rpc.Client
+	ID      uint32
+	Addr    string
+	rpc     *rpc.Client
+	Removed bool // left the cluster gracefully (Part E2); excluded from broadcasts
 }
+
+// RemoveArgs names a server to remove gracefully.
+type RemoveArgs struct{ ID uint32 }
 
 // RegisterArgs / RegisterReply: a server announcing itself to the manager.
 type RegisterArgs struct{ Addr string }
@@ -75,8 +80,14 @@ func (m *Manager) Register(args RegisterArgs, reply *RegisterReply) error {
 			return nil
 		}
 	}
+	if m.current.Version != 0 { // the cluster is running: this is a join (Part E1)
+		reply.ID = uint32(len(m.servers))
+		m.servers = append(m.servers, serverInfo{ID: reply.ID, Addr: args.Addr})
+		go m.join(reply.ID)
+		return nil
+	}
 	if len(m.servers) >= m.expected {
-		return errorf(CodeUnavailable, "cluster already has %d servers (adding servers is Part E)", m.expected)
+		return errorf(CodeUnavailable, "cluster still starting: retry the registration")
 	}
 	reply.ID = uint32(len(m.servers))
 	m.servers = append(m.servers, serverInfo{ID: reply.ID, Addr: args.Addr})
@@ -84,6 +95,188 @@ func (m *Manager) Register(args RegisterArgs, reply *RegisterReply) error {
 		go m.assignInitial()
 	}
 	return nil
+}
+
+// activeIDs lists the servers that have not been removed. Call with m.mu held.
+func (m *Manager) activeIDs() []uint32 {
+	var ids []uint32
+	for _, s := range m.servers {
+		if !s.Removed {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
+}
+
+// membersMsg is the current worker set. Call with m.mu held.
+func (m *Manager) membersMsg() Members {
+	msg := Members{Version: m.membersV, Start: make(map[uint32]uint64, len(m.workers))}
+	for w, st := range m.workers {
+		msg.Start[w] = st
+	}
+	return msg
+}
+
+// join adds a server that registered after start-up (Part E1):
+//  1. give it an empty assignment (managed, owns nothing), and the worker set;
+//  2. pick the range with the most model keys and split it at the midpoint;
+//  3. have the newcomer Fetch the upper half from its owner (two-phase transfer);
+//  4. publish map version+1, after telling both servers what they now own.
+//
+// The newcomer only owns the range once it holds the data, and the map is
+// published only after that, so a client is never routed to an empty server.
+func (m *Manager) join(id uint32) {
+	<-m.ready
+	m.changeMu.Lock()
+	defer m.changeMu.Unlock()
+	m.mu.Lock()
+	cur, rule := m.current, m.rule
+	m.mu.Unlock()
+	if err := m.callServer(id, "ParameterServer.Assign", Assignment{Version: cur.Version, Width: m.width, Rule: rule}); err != nil {
+		log.Printf("manager: join of server %d failed (assign): %v", id, err)
+		return
+	}
+	m.memberMu.Lock()
+	m.mu.Lock()
+	msg := m.membersMsg()
+	m.mu.Unlock()
+	err := m.callServer(id, "ParameterServer.SetMembers", msg)
+	m.memberMu.Unlock()
+	if err != nil {
+		log.Printf("manager: join of server %d failed (members): %v", id, err)
+		return
+	}
+	i, size := largestEntry(cur.Entries, m.numKeys)
+	if size < 2 {
+		log.Printf("manager: server %d joined but no range is large enough to split", id)
+		return
+	}
+	e := cur.Entries[i]
+	mid := e.Range.Begin + size/2
+	r := Range{mid, e.Range.End}
+	var rep FetchReply
+	if err := m.callServerReply(id, "ParameterServer.Fetch", FetchArgs{Range: r, From: e.Addr}, &rep); err != nil {
+		log.Printf("manager: join of server %d failed (fetch [%d, %d) from server %d): %v", id, r.Begin, r.End, e.Server, err)
+		return
+	}
+	m.mu.Lock()
+	addr := m.servers[id].Addr
+	m.mu.Unlock()
+	next := OwnershipMap{Version: cur.Version + 1, Width: cur.Width}
+	next.Entries = append(next.Entries, cur.Entries[:i]...)
+	next.Entries = append(next.Entries, MapEntry{Range: Range{e.Range.Begin, mid}, Server: e.Server, Addr: e.Addr},
+		MapEntry{Range: r, Server: id, Addr: addr})
+	next.Entries = append(next.Entries, cur.Entries[i+1:]...)
+	m.publish(next, []uint32{e.Server, id})
+	log.Printf("manager: server %d joined with [%d, %d) from server %d (%d keys copied, %d changed during the copy); map version %d",
+		id, r.Begin, r.End, e.Server, rep.SnapshotKeys, rep.ChangedKeys, next.Version)
+}
+
+// RemoveServer removes a server gracefully (RPC "Manager.RemoveServer", Part E2):
+// each of its ranges is fetched by a neighbouring server (left if possible) with
+// the two-phase transfer, then the map is published without it.
+func (m *Manager) RemoveServer(args RemoveArgs, _ *Ack) error {
+	<-m.ready
+	m.changeMu.Lock()
+	defer m.changeMu.Unlock()
+	m.mu.Lock()
+	if int(args.ID) >= len(m.servers) || m.servers[args.ID].Removed {
+		m.mu.Unlock()
+		return errorf(CodeInvalidArgument, "no active server %d", args.ID)
+	}
+	if len(m.activeIDs()) < 2 {
+		m.mu.Unlock()
+		return errorf(CodeInvalidArgument, "cannot remove the last server")
+	}
+	cur, from := m.current, m.servers[args.ID].Addr
+	m.mu.Unlock()
+	next := OwnershipMap{Version: cur.Version + 1, Width: cur.Width, Entries: append([]MapEntry(nil), cur.Entries...)}
+	touched := []uint32{args.ID}
+	var firstErr error
+	for i, e := range next.Entries {
+		if e.Server != args.ID {
+			continue
+		}
+		nb := i - 1 // neighbours never share an owner (adjacent entries are merged)
+		if nb < 0 {
+			nb = i + 1
+		}
+		to := next.Entries[nb]
+		var rep FetchReply
+		if err := m.callServerReply(to.Server, "ParameterServer.Fetch", FetchArgs{Range: e.Range, From: from}, &rep); err != nil {
+			firstErr = fmt.Errorf("moving [%d, %d) to server %d: %w", e.Range.Begin, e.Range.End, to.Server, err)
+			break // publish what has moved so far
+		}
+		next.Entries[i].Server, next.Entries[i].Addr = to.Server, to.Addr
+		touched = append(touched, to.Server)
+		log.Printf("manager: removing server %d: [%d, %d) moved to server %d (%d keys, %d changed during the copy)",
+			args.ID, e.Range.Begin, e.Range.End, to.Server, rep.SnapshotKeys, rep.ChangedKeys)
+	}
+	next.Entries = mergeEntries(next.Entries)
+	m.publish(next, touched)
+	if firstErr != nil {
+		return firstErr
+	}
+	m.mu.Lock()
+	m.servers[args.ID].Removed = true
+	m.mu.Unlock()
+	log.Printf("manager: server %d removed; map version %d", args.ID, next.Version)
+	return nil
+}
+
+// publish tells the touched servers what they own in next, then makes next the
+// current map. Servers are told first, so clients never see a map ahead of them.
+func (m *Manager) publish(next OwnershipMap, touched []uint32) {
+	m.mu.Lock()
+	rule := m.rule
+	m.mu.Unlock()
+	seen := map[uint32]bool{}
+	for _, id := range touched {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		var ranges []Range
+		for _, e := range next.Entries {
+			if e.Server == id {
+				ranges = append(ranges, e.Range)
+			}
+		}
+		if err := m.callServer(id, "ParameterServer.Assign", Assignment{Version: next.Version, Ranges: ranges, Width: m.width, Rule: rule}); err != nil {
+			log.Printf("manager: assigning map version %d to server %d: %v", next.Version, id, err)
+		}
+	}
+	m.mu.Lock()
+	m.current = next
+	m.mu.Unlock()
+}
+
+// largestEntry returns the entry holding the most model keys [0, numKeys).
+func largestEntry(entries []MapEntry, numKeys uint64) (int, uint64) {
+	best, bestSize := 0, uint64(0)
+	for i, e := range entries {
+		var size uint64
+		if e.Range.Begin < numKeys {
+			size = min(e.Range.End, numKeys) - e.Range.Begin
+		}
+		if size > bestSize {
+			best, bestSize = i, size
+		}
+	}
+	return best, bestSize
+}
+
+// mergeEntries joins adjacent entries with the same owner.
+func mergeEntries(entries []MapEntry) []MapEntry {
+	var out []MapEntry
+	for _, e := range entries {
+		if n := len(out); n > 0 && out[n-1].Server == e.Server && out[n-1].Range.End == e.Range.Begin {
+			out[n-1].Range.End = e.Range.End
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func (m *Manager) assignInitial() {
@@ -170,10 +363,10 @@ func (m *Manager) SetUpdater(rule UpdateRule, _ *Ack) error {
 	<-m.ready
 	m.mu.Lock()
 	m.rule = rule
-	n := len(m.servers)
+	ids := m.activeIDs()
 	m.mu.Unlock()
-	for id := 0; id < n; id++ {
-		if err := m.callServer(uint32(id), "ParameterServer.SetUpdater", rule); err != nil {
+	for _, id := range ids {
+		if err := m.callServer(id, "ParameterServer.SetUpdater", rule); err != nil {
 			return fmt.Errorf("server %d: %w", id, err)
 		}
 	}
@@ -189,11 +382,11 @@ type ClusterStats struct {
 func (m *Manager) Stats(_ struct{}, reply *ClusterStats) error {
 	<-m.ready
 	m.mu.Lock()
-	n := len(m.servers)
+	ids := m.activeIDs()
 	m.mu.Unlock()
-	for id := 0; id < n; id++ {
+	for _, id := range ids {
 		var st ServerStats
-		if err := m.callServerReply(uint32(id), "ParameterServer.Stats", struct{}{}, &st); err != nil {
+		if err := m.callServerReply(id, "ParameterServer.Stats", struct{}{}, &st); err != nil {
 			return fmt.Errorf("server %d: %w", id, err)
 		}
 		reply.Servers = append(reply.Servers, st)
@@ -225,14 +418,11 @@ func (m *Manager) changeMembers(change func(map[uint32]uint64)) error {
 	m.mu.Lock()
 	change(m.workers)
 	m.membersV++
-	msg := Members{Version: m.membersV, Start: make(map[uint32]uint64, len(m.workers))}
-	for w, st := range m.workers {
-		msg.Start[w] = st
-	}
-	n := len(m.servers)
+	msg := m.membersMsg()
+	ids := m.activeIDs()
 	m.mu.Unlock()
-	for id := 0; id < n; id++ {
-		if err := m.callServer(uint32(id), "ParameterServer.SetMembers", msg); err != nil {
+	for _, id := range ids {
+		if err := m.callServer(id, "ParameterServer.SetMembers", msg); err != nil {
 			return fmt.Errorf("server %d: %w", id, err)
 		}
 	}
