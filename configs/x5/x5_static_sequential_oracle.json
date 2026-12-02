@@ -1,0 +1,48 @@
+{
+  "experiment": "x5_static_sequential_oracle",
+  "seed": 51,
+  "cluster": {
+    "servers": 2,
+    "replication": 0
+  },
+  "consistency": {
+    "mode": "sequential",
+    "tau": 0
+  },
+  "model": {
+    "num_keys": 20000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.05,
+    "target": {
+      "dist": "normal",
+      "mean": 0.0,
+      "std": 1.0
+    }
+  },
+  "workers": {
+    "count": 4,
+    "iterations": 100,
+    "compute_ms": {
+      "dist": "const",
+      "mean": 0
+    },
+    "stragglers": {
+      "fraction": 0.0,
+      "slowdown": 1
+    }
+  },
+  "access": {
+    "mode": "dense",
+    "range_size": 20000
+  },
+  "gradient": {
+    "type": "target_diff",
+    "noise_std": 0.0
+  },
+  "scenario": [],
+  "output": {
+    "dir": "results/x5/x5_static_sequential_oracle",
+    "observer_every_ms": 20
+  }
+}

@@ -67,7 +67,7 @@ Output (in `output.dir`, default under `results/`, which git ignores):
 | `oracle.csv` | dense full-range `target_diff` runs only: worker 0's measured distance per iteration vs the brief's formula |
 | `throughput.csv` | θ(t): completed pushes in a 1 s sliding window, every 100 ms |
 | `events.csv` | every scenario event and its outcome |
-| `summary.json` | throughput, p50/p99 latencies, bytes, distances, staleness, recovery times, worker errors |
+| `summary.json` | throughput, p50/p99 latencies, bytes, distances, staleness, recovery times, worker errors, `retried_ops`; with `gradient: fixed`, `fixed_exact` / `fixed_max_abs_diff` (exactly-once check, below) |
 | `logs/server-0.log` | the server process's log |
 
 Scenario actions (brief section 5.6), triggered by `time_s` or by the iteration
@@ -79,7 +79,9 @@ of the slowest active worker:
 | `kill_worker` (`target`) | Cancels the worker and closes its connection. |
 | `add_worker` (`args.count`) | New workers join at the current iteration. |
 | `delay_link` (`args.ms`, `args.jitter_ms`, optional `args.worker`) | A TCP proxy delays each direction of the worker-to-server link. |
-| `add_server`, `remove_server`, `drop_link`, `partition` | Recorded as unsupported (need Parts C, E, F). |
+| `add_server` (`args.count`, default 1) | Starts new server processes; each joins the running cluster (Part E). Runs in the background; the outcome records how long the joins took. |
+| `remove_server` (`target` = server id) | Graceful removal through the manager, then the process is stopped (Part E). |
+| `drop_link`, `partition` | Recorded as unsupported (need Part F). |
 
 Notes on the metrics:
 
@@ -95,6 +97,13 @@ Notes on the metrics:
   gives 0. `null` means throughput never came back before the run ended.
 - The harness always runs a manager plus `cluster.servers` servers;
   `-servers N` overrides the config (used by `scripts/x2_scaling.sh`).
+- `retries` in `ops.csv`: how deep the request had to retry after a stale map
+  or an unreachable server (0 = first attempt succeeded).
+- Exactly-once check: with `gradient: fixed` the gradient depends only on
+  (worker, iteration, key), so the harness replays every worker's key stream
+  offline and compares the final model (`fixed_exact`). With a power-of-two
+  learning rate the comparison is bitwise. It is skipped with `f32`, the
+  threshold filter, worker churn or a killed server.
 
 ## Distributed cluster (Part C)
 
@@ -182,6 +191,10 @@ Servers can join and leave while workers keep training.
 
 ```sh
 ./bin/server -addr 127.0.0.1:9003 -manager 127.0.0.1:8999   # joins a running cluster
+./bin/psctl map                 # ownership map (psctl -manager <addr> ... for another manager)
+./bin/psctl stats               # per-server ranges, keys, clocks
+./bin/psctl remove 1            # graceful removal of server 1
+sh scripts/x5_elasticity.sh 3   # X5: joins and removal under load, 3 runs per config
 ```
 
 - Join: a server that registers after start-up gets the upper half of the
@@ -209,6 +222,14 @@ Servers can join and leave while workers keep training.
   before a stale worker's re-routed part arrives (it then applies late). Fixing
   it needs the client's map version in each request so the neighbour counts
   only complete arrivals.
+- Clients retry each rejected part on its own, as soon as it is rejected. An
+  earlier version retried a request's rejected parts only after all its parts
+  had returned; with two joins and two workers on different stale maps that
+  deadlocked in sequential mode (each worker held a barrier the other needed).
+  `TestStaleMapsAfterTwoJoinsDoNotDeadlock` reproduces it.
+- X5 (`configs/x5/`): doubling 2 → 4 servers and removing one under load, in
+  eventual, bounded and sequential modes; every run checks exactly-once
+  (`fixed_exact`) or the X1 oracle.
 - Not moved with a range: task-id records (a retried push whose first reply
   was lost during a move could apply twice: a fault-tolerance case, Part F)
   and key caches (a miss resends the keys).
@@ -293,9 +314,11 @@ key lists/ranges, RPC client/server, asynchronous handles, concurrency protectio
 update-rule registration, task dependencies with failure propagation, task ids
 with duplicate suppression, typed errors, the Part B harness, distribution
 (manager, range partitioning, client routing with map refresh), per-range
-vector clocks, and sequential / bounded-delay / eventual consistency.
+vector clocks, sequential / bounded-delay / eventual consistency,
+communication optimisations (Part D: key caching, reduced precision, threshold
+filter) and elasticity (Part E: server join and graceful removal under load,
+consistency across changes, X5).
 
-Not implemented yet: communication optimisations (Part D), elasticity (Part E),
-replication and fault tolerance (Part F).
+Not implemented yet: replication and fault tolerance (Part F).
 
 

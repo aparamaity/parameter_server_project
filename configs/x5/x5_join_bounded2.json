@@ -1,0 +1,60 @@
+{
+  "experiment": "x5_join_bounded2",
+  "seed": 51,
+  "cluster": {
+    "servers": 2,
+    "replication": 0
+  },
+  "consistency": {
+    "mode": "bounded",
+    "tau": 2
+  },
+  "model": {
+    "num_keys": 100000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.0078125,
+    "target": {
+      "dist": "normal",
+      "mean": 0.0,
+      "std": 1.0
+    }
+  },
+  "workers": {
+    "count": 8,
+    "iterations": 2000,
+    "compute_ms": {
+      "dist": "const",
+      "mean": 2
+    },
+    "stragglers": {
+      "fraction": 0.0,
+      "slowdown": 1
+    }
+  },
+  "access": {
+    "mode": "sparse",
+    "keys_per_iter": 200,
+    "zipf_s": 1.1,
+    "scatter": true
+  },
+  "gradient": {
+    "type": "fixed",
+    "noise_std": 0.0
+  },
+  "scenario": [
+    {
+      "at": {
+        "time_s": 2.0
+      },
+      "action": "add_server",
+      "args": {
+        "count": 2
+      }
+    }
+  ],
+  "output": {
+    "dir": "results/x5/x5_join_bounded2",
+    "observer_every_ms": 100
+  }
+}

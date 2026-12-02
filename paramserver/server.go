@@ -81,7 +81,7 @@ type Ack struct {
 	MapVersion uint64 // the ownership-map version this server knows (Part E3): a newer one means "refresh"
 	Dropped    int    // filled in by a routed client: keys not sent by the threshold filter (Part D)
 	Duplicate  bool
-	Retries    int    // filled in by a routed client: rounds retried after NOT_OWNER/UNAVAILABLE
+	Retries    int    // filled in by a routed client: deepest retry of any part after NOT_OWNER/UNAVAILABLE
 	Clock      VClock // max clock over the pushed keys after this push (brief 5.2: Ack{clock})
 }
 type Values struct {

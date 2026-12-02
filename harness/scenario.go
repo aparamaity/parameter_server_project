@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 // *Cluster implements it; tests can supply a fake.
 type Control interface {
 	KillServer(i int) error
+	AddServer() (int, error)  // a new server joins the running cluster (Part E1)
+	RemoveServer(i int) error // graceful removal (Part E2)
 }
 
 // delayArgs are the arguments of delay_link. The only link the harness can
@@ -28,10 +31,8 @@ type countArgs struct {
 // unsupported lists brief 5.6 actions that need parts of the system that do
 // not exist yet. They are recorded in events.csv rather than silently ignored.
 var unsupported = map[string]string{
-	"add_server":    "unsupported: needs range transfer to a new server (Part E)",
-	"remove_server": "unsupported: needs graceful hand-over (Part E)",
-	"drop_link":     "unsupported: message loss needs retries and idempotence (Part F)",
-	"partition":     "unsupported: needs failure handling (Part F)",
+	"drop_link": "unsupported: message loss needs retries and idempotence (Part F)",
+	"partition": "unsupported: needs failure handling (Part F)",
 }
 
 // pollScenario fires every pending event whose trigger is met: wall-clock
@@ -89,6 +90,20 @@ func (rs *runState) fire(e EventConfig) {
 	ts := nowNs()
 	outcome := "ok"
 	switch e.Action {
+	case "add_server", "remove_server":
+		// Cluster changes take a while (a range transfer); run them in the
+		// background so the worker whose iteration fired the event is not held
+		// up. The event is recorded with the time it started.
+		if rs.ctl == nil {
+			outcome = "error: no cluster control (cluster not launched by the harness)"
+			break
+		}
+		rs.actions.Add(1)
+		go func() {
+			defer rs.actions.Done()
+			rs.metrics.Event(EventRecord{TsNs: ts, Action: e.Action, Args: argString(e), Outcome: rs.clusterChange(e)})
+		}()
+		return
 	case "kill_server":
 		if rs.ctl == nil {
 			outcome = "error: no cluster control (server not launched by the harness)"
@@ -133,6 +148,30 @@ func (rs *runState) fire(e EventConfig) {
 	rs.metrics.Event(EventRecord{TsNs: ts, Action: e.Action, Args: argString(e), Outcome: outcome})
 }
 
+// clusterChange performs add_server (args.count, default 1) or remove_server (target).
+func (rs *runState) clusterChange(e EventConfig) string {
+	start := time.Now()
+	if e.Action == "remove_server" {
+		if err := rs.ctl.RemoveServer(e.Target); err != nil {
+			return "error: " + err.Error()
+		}
+		return fmt.Sprintf("ok: server %d removed after %.0f ms", e.Target, msSince(start))
+	}
+	a := countArgs{Count: 1}
+	if err := decodeArgs(e, &a); err != nil {
+		return "error: " + err.Error()
+	}
+	var ids []int
+	for i := 0; i < a.Count; i++ {
+		id, err := rs.ctl.AddServer()
+		if err != nil {
+			return fmt.Sprintf("error after adding %v: %v", ids, err)
+		}
+		ids = append(ids, id)
+	}
+	return fmt.Sprintf("ok: servers %v joined after %.0f ms", ids, msSince(start))
+}
+
 func decodeArgs(e EventConfig, v any) error {
 	if len(e.Args) == 0 {
 		return nil
@@ -143,7 +182,12 @@ func decodeArgs(e EventConfig, v any) error {
 func argString(e EventConfig) string {
 	s := fmt.Sprintf("target=%d", e.Target)
 	if len(e.Args) > 0 {
-		s += " args=" + string(e.Args)
+		var buf bytes.Buffer
+		if json.Compact(&buf, e.Args) == nil {
+			s += " args=" + buf.String()
+		} else {
+			s += " args=" + string(e.Args)
+		}
 	}
 	return s
 }

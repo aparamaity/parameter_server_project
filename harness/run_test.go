@@ -82,24 +82,15 @@ func TestFixedGradientsExactlyOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	addr := startCluster(t, 3, cfg.Model.NumKeys, 2, cfg.Model.LearningRate) // 3 servers: pushes are split
-	if _, err := Run(context.Background(), cfg, addr, nil); err != nil {
+	s, err := Run(context.Background(), cfg, addr, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Offline replay of exactly the same key sets.
-	width := uint64(cfg.Model.ValueWidth)
-	want := make([]float64, cfg.Model.NumKeys*width)
-	wl := NewWorkload(cfg)
-	for k := 0; k < cfg.Workers.Count; k++ {
-		s := wl.Stream(k)
-		for it := 1; it <= cfg.Workers.Iterations; it++ {
-			for _, key := range s.NextTarget().Keys {
-				for j := uint64(0); j < width; j++ {
-					want[key*width+j] -= cfg.Model.LearningRate * FixedGradient(k, it, key, int(j))
-				}
-			}
-		}
+	if s.FixedExact == nil || !*s.FixedExact {
+		t.Fatalf("summary: fixed_exact %v, max diff %v", s.FixedExact, s.FixedMaxAbsDiff)
 	}
+	// Cross-check the summary's verdict with an independent pull.
+	want := FixedExpected(cfg)
 	c, err := paramserver.Connect(addr, 77)
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +104,36 @@ func TestFixedGradientsExactlyOnce(t *testing.T) {
 		if got.Data[i] != want[i] {
 			t.Fatalf("index %d: server %v, offline %v", i, got.Data[i], want[i])
 		}
+	}
+}
+
+// The check must notice missing work: the replay expects one more iteration
+// than the workers ran. It must also refuse runs it cannot judge.
+func TestFixedCheckDetectsMissingWork(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Consistency = ConsistencyConfig{Mode: "eventual"}
+	cfg.Model.LearningRate = 1.0 / 128
+	cfg.Workers.Count, cfg.Workers.Iterations = 2, 10
+	cfg.Gradient = GradientConfig{Type: "fixed"}
+	addr := startCluster(t, 2, cfg.Model.NumKeys, 2, cfg.Model.LearningRate)
+	if _, err := Run(context.Background(), cfg, addr, nil); err != nil {
+		t.Fatal(err)
+	}
+	c, err := paramserver.Connect(addr, 77)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got, err := pullModel(context.Background(), c, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Workers.Iterations = 11 // the replay now expects work that never happened
+	if d := maxAbsDiff(got, FixedExpected(cfg)); d == 0 {
+		t.Fatal("the replay did not notice a missing iteration")
+	}
+	if fixedCheckApplies(&Config{Gradient: GradientConfig{Type: "fixed"}, Scenario: []EventConfig{{Action: "kill_server"}}}) {
+		t.Fatal("a killed server loses data: the check must not apply")
 	}
 }
 
@@ -185,32 +206,8 @@ func TestFixedGradientsExactlyOnceWithKeyCache(t *testing.T) {
 	if s.KeyCacheHits == 0 || s.KeyCacheMisses != 0 {
 		t.Fatalf("key cache hits %d misses %d", s.KeyCacheHits, s.KeyCacheMisses)
 	}
-	width := uint64(cfg.Model.ValueWidth)
-	want := make([]float64, cfg.Model.NumKeys*width)
-	wl := NewWorkload(cfg)
-	for k := 0; k < cfg.Workers.Count; k++ {
-		st := wl.Stream(k)
-		for it := 1; it <= cfg.Workers.Iterations; it++ {
-			for _, key := range st.NextTarget().Keys {
-				for j := uint64(0); j < width; j++ {
-					want[key*width+j] -= cfg.Model.LearningRate * FixedGradient(k, it, key, int(j))
-				}
-			}
-		}
-	}
-	c, err := paramserver.Connect(addr, 77)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	got, err := c.Pull(paramserver.Target{Dense: true, End: cfg.Model.NumKeys}).Wait(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range want {
-		if got.Data[i] != want[i] {
-			t.Fatalf("index %d: server %v, offline %v", i, got.Data[i], want[i])
-		}
+	if s.FixedExact == nil || !*s.FixedExact {
+		t.Fatalf("fixed_exact %v, max diff %v", s.FixedExact, s.FixedMaxAbsDiff)
 	}
 }
 

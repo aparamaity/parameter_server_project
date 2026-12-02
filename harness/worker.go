@@ -123,7 +123,7 @@ func (w *worker) run(ctx context.Context) error {
 		vals, err := hp.Wait(ctx)
 		w.metrics.Op(OpRecord{TsNs: nowNs(), Worker: w.id, Iteration: t, Op: "pull", NKeys: len(keys),
 			BytesOut: keyPayload(target), BytesIn: 8 * int64(len(keys)) * int64(1+w.cfg.Model.ValueWidth),
-			LatencyMs: msSince(pullStart), Status: status(err)})
+			LatencyMs: msSince(pullStart), Status: status(err), Retries: vals.Retries})
 		if err != nil {
 			return err
 		}
@@ -153,7 +153,7 @@ func (w *worker) run(ctx context.Context) error {
 			ack, err := h.Wait(ctx)
 			w.metrics.Op(OpRecord{TsNs: nowNs(), Worker: w.id, Iteration: t, Op: "push", NKeys: len(keys),
 				BytesOut: keyPayload(target) + 8*int64(len(grad)), LatencyMs: msSince(pushStart), Status: status(err),
-				Dropped: ack.Dropped})
+				Dropped: ack.Dropped, Retries: ack.Retries})
 			if err == nil {
 				w.progress.Complete(w.id, t)
 				w.metrics.Iter(IterRecord{Worker: w.id, Iteration: t, TStartNs: tStart.UnixNano(),

@@ -33,6 +33,8 @@ type runState struct {
 	idle    *sync.Cond // signalled when active drops to zero
 	ended   bool       // set once the run is over: no more workers may start
 
+	actions sync.WaitGroup // background cluster changes (add_server, remove_server)
+
 	scMu      sync.Mutex    // guards the scenario state below
 	scPending []EventConfig // events not yet fired
 	scEnded   bool
@@ -90,6 +92,7 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 	rs.ended = true
 	rs.mu.Unlock()
 	duration := time.Since(rs.start)
+	rs.actions.Wait() // a cluster change may still be finishing
 	cancel()
 	<-scenarioDone
 	<-obsDone
@@ -126,9 +129,15 @@ func Run(ctx context.Context, cfg *Config, addr string, ctl Control) (*Summary, 
 		}
 		rs.metrics.Clock(ClockRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Clocks: st.Clocks, Segments: segs})
 	}
-	if d, err := Distance(ctx, observer, rs.wl, cfg); err == nil {
+	if model, err := pullModel(ctx, observer, cfg); err == nil {
+		d := distance(model, rs.wl.Target)
 		s.FinalDistance = &d
 		rs.metrics.Conv(ConvRecord{TsNs: nowNs(), Iteration: rs.progress.Min(), Dist: d, Source: "final"})
+		if fixedCheckApplies(cfg) && len(s.WorkerErrors) == 0 {
+			diff := maxAbsDiff(model, FixedExpected(cfg))
+			exact := diff == 0
+			s.FixedMaxAbsDiff, s.FixedExact = &diff, &exact
+		}
 	}
 	rs.metrics.Summarise(s, rs.start.UnixNano(), rs.start.Add(duration).UnixNano())
 	if cfg.Output.Dir != "" {
@@ -371,16 +380,77 @@ func (rs *runState) oracleHook(t int, _ paramserver.Target, data []float64) {
 
 // Distance pulls the whole model and returns the Euclidean distance ||w - w*|| (brief 5.5).
 func Distance(ctx context.Context, c *paramserver.Client, wl *Workload, cfg *Config) (float64, error) {
-	vals, err := c.Pull(paramserver.Target{Dense: true, Begin: 0, End: cfg.Model.NumKeys}).Wait(ctx)
+	model, err := pullModel(ctx, c, cfg)
 	if err != nil {
 		return 0, err
 	}
+	return distance(model, wl.Target), nil
+}
+
+func pullModel(ctx context.Context, c *paramserver.Client, cfg *Config) ([]float64, error) {
+	vals, err := c.Pull(paramserver.Target{Dense: true, Begin: 0, End: cfg.Model.NumKeys}).Wait(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return vals.Data, nil
+}
+
+func distance(model, target []float64) float64 {
 	sum := 0.0
-	for i, v := range vals.Data {
-		d := v - wl.Target[i]
+	for i, v := range model {
+		d := v - target[i]
 		sum += d * d
 	}
-	return math.Sqrt(sum), nil
+	return math.Sqrt(sum)
+}
+
+// fixedCheckApplies: with fixed gradients the final model depends only on
+// which keys each worker pushed, so it can be replayed offline - as long as
+// every push is sent in full and kept: no lossy encoding, no filter, no worker
+// joining or leaving mid-run, and no server killed (its range would be lost).
+// Adding or removing servers gracefully is allowed: that is what it checks.
+func fixedCheckApplies(cfg *Config) bool {
+	if cfg.Gradient.Type != "fixed" || cfg.Optimizations.FilterThreshold > 0 || cfg.Optimizations.Precision == "f32" {
+		return false
+	}
+	for _, e := range cfg.Scenario {
+		switch e.Action {
+		case "add_worker", "remove_worker", "kill_server":
+			return false
+		}
+	}
+	return true
+}
+
+// FixedExpected replays every worker's key stream offline: the model every
+// push applied exactly once must equal (weights start at zero). With a
+// power-of-two learning rate every sum is exact, so the comparison is bitwise.
+func FixedExpected(cfg *Config) []float64 {
+	width := cfg.Model.ValueWidth
+	want := make([]float64, int(cfg.Model.NumKeys)*width)
+	wl := NewWorkload(cfg)
+	for k := 0; k < cfg.Workers.Count; k++ {
+		st := wl.Stream(k)
+		for it := 1; it <= cfg.Workers.Iterations; it++ {
+			for _, key := range ExpandKeys(st.NextTarget()) {
+				for j := 0; j < width; j++ {
+					want[int(key)*width+j] -= cfg.Model.LearningRate * FixedGradient(k, it, key, j)
+				}
+			}
+		}
+	}
+	return want
+}
+
+func maxAbsDiff(a, b []float64) float64 {
+	if len(a) != len(b) {
+		return math.Inf(1)
+	}
+	m := 0.0
+	for i := range a {
+		m = max(m, math.Abs(a[i]-b[i]))
+	}
+	return m
 }
 
 func norm(xs []float64) float64 {

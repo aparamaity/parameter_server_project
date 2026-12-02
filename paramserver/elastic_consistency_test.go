@@ -240,3 +240,44 @@ func TestPendingBarrierMovesWithRange(t *testing.T) {
 	}
 	allEqual(t, v.Data, -2, "both workers' iteration-1 gradients, on both servers")
 }
+
+// Regression (found by stress-testing the harness in E-4): after two joins,
+// two workers with different stale maps must not deadlock. Worker 1 (map v1)
+// is rejected by server 0 but buffered at server 1's barrier; worker 2 (map
+// v2) is buffered at servers 0 and 2 but rejected by server 1. If a rejected
+// part were retried only once all its sibling parts returned, each worker
+// would wait for a barrier that needs the other's rejected part.
+func TestStaleMapsAfterTwoJoinsDoNotDeadlock(t *testing.T) {
+	lc := seqCluster(t, 2, 2000, 1) // [0, 1000) and [1000, max)
+	ctx := testContext(t)
+	a := worker(t, lc, 1)                     // keeps map v1
+	worker(t, lc, 2)                          // registers worker 2
+	if _, err := lc.AddServer(); err != nil { // join 1 takes [500, 1000) from server 0
+		t.Fatal(err)
+	}
+	b, err := Connect(lc.ManagerAddr, 2, ConnectOptions{}) // worker 2 with map v2
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	full := Target{Dense: true, Begin: 0, End: 2000}
+	ha := a.Push(full, ones(2000), seq(1)) // server 0: NOT_OWNER; server 1: buffered
+	notDoneWithin(t, ha, 50*time.Millisecond, "worker 1's push with worker 2 missing")
+	if _, err := lc.AddServer(); err != nil { // join 2 takes [1500, max) from server 1
+		t.Fatal(err)
+	}
+	hb := b.Push(full, ones(2000), seq(1)) // servers 0, 2: buffered; server 1: NOT_OWNER
+	for _, h := range []*Task[Ack]{ha, hb} {
+		if _, err := h.Wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, err := a.Pull(full, seq(2)).Wait(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allEqual(t, v.Data, -2, "both workers' iteration-1 gradients on all four servers")
+	if m := checkMap(t, lc, 4); m.Version != 3 {
+		t.Fatalf("map version %d, want 3", m.Version)
+	}
+}

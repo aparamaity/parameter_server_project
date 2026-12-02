@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// Routing limits. A request that keeps hitting stale maps or unreachable servers
-// gives up after maxAttempts rounds or callTimeout, whichever comes first.
+// Routing limits. A part that keeps hitting stale maps or unreachable servers
+// gives up after maxAttempts attempts or callTimeout, whichever comes first.
 const (
 	maxAttempts = 12
 	callTimeout = 30 * time.Second
@@ -220,8 +220,15 @@ func (r *router) call(addr, method string, args, reply any) error {
 	return nil
 }
 
-// do runs fn on every part in parallel and retries the parts that failed with
-// NOT_OWNER or UNAVAILABLE after refreshing the map. Any other error is final.
+// do runs fn on every part in parallel. A part that fails with NOT_OWNER or
+// UNAVAILABLE is retried on its own, as soon as it fails, after refreshing the
+// map; any other error is final. It returns the deepest retry round reached.
+//
+// Parts are retried independently, not in rounds, because in sequential mode a
+// part that did arrive is held at its server's barrier until every worker has
+// arrived. If a rejected part had to wait for its siblings, two workers with
+// stale maps after two joins could each hold the part the other's barrier
+// needs: a distributed deadlock (found by stress-testing the harness, Part E4).
 //
 // Task ids (push): a retry of an unchanged part to the same server keeps its
 // sequence number, so a duplicate is suppressed if the first attempt was in
@@ -235,60 +242,63 @@ func (r *router) do(m OwnershipMap, parts []*part, width int, isPush, ticks bool
 		}
 	}
 	deadline := time.Now().Add(callTimeout)
-	for attempt := 0; len(parts) > 0; attempt++ {
-		errs := make([]error, len(parts))
-		var wg sync.WaitGroup
-		for i, p := range parts {
-			wg.Add(1)
-			go func() { defer wg.Done(); errs[i] = fn(p) }()
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+		deepest  int
+	)
+	fail := func(e error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = e
 		}
-		wg.Wait()
-		var failed []*part
-		var last error
-		for i, e := range errs {
-			if e == nil {
-				continue
-			}
-			switch CodeOf(e) {
-			case CodeNotOwner, CodeUnavailable:
-				failed, last = append(failed, parts[i]), e
-			default:
-				return retries, e
-			}
+		mu.Unlock()
+	}
+	var run func(p *part, m OwnershipMap, attempt int)
+	run = func(p *part, m OwnershipMap, attempt int) {
+		defer wg.Done()
+		e := fn(p)
+		if e == nil {
+			return
 		}
-		if len(failed) == 0 {
-			return retries, nil
+		if c := CodeOf(e); (c != CodeNotOwner && c != CodeUnavailable) || attempt+1 >= maxAttempts || time.Now().After(deadline) {
+			fail(e)
+			return
 		}
-		if attempt+1 >= maxAttempts || time.Now().After(deadline) {
-			return retries, last
-		}
-		retries++
+		mu.Lock()
+		deepest = max(deepest, attempt+1)
+		mu.Unlock()
 		time.Sleep(min(time.Duration(2<<attempt)*time.Millisecond, 200*time.Millisecond))
 		r.refresh(m.Version)
 		m = r.snapshot()
-		var next []*part
-		for _, p := range failed {
-			subs := m.resplit(p, width)
-			if len(subs) == 0 && p.n == 0 {
-				subs = []*part{p} // an empty "tick" part: resend it to the same server
-			}
-			if ticks && p.n > 0 && !hasAddr(subs, p.addr) {
-				// Part E3: every key of this part moved to another server, so this
-				// server would never hear from us for this iteration: tick it.
-				subs = append(subs, &part{addr: p.addr})
-			}
-			if len(subs) == 1 && subs[0].addr == p.addr {
-				subs[0].seq = p.seq // same keys, same server: same task id
-			} else if isPush {
-				for _, s := range subs {
-					s.seq = r.seq.Add(1)
-				}
-			}
-			next = append(next, subs...)
+		subs := m.resplit(p, width)
+		if len(subs) == 0 && p.n == 0 {
+			subs = []*part{p} // an empty "tick" part: resend it to the same server
 		}
-		parts = next
+		if ticks && p.n > 0 && !hasAddr(subs, p.addr) {
+			// Part E3: every key of this part moved to another server, so this
+			// server would never hear from us for this iteration: tick it.
+			subs = append(subs, &part{addr: p.addr})
+		}
+		if len(subs) == 1 && subs[0].addr == p.addr {
+			subs[0].seq = p.seq // same keys, same server: same task id
+		} else if isPush {
+			for _, s := range subs {
+				s.seq = r.seq.Add(1)
+			}
+		}
+		for _, s := range subs {
+			wg.Add(1)
+			go run(s, m, attempt+1)
+		}
 	}
-	return retries, nil
+	for _, p := range parts {
+		wg.Add(1)
+		go run(p, m, 0)
+	}
+	wg.Wait()
+	return deepest, firstErr
 }
 
 func targetSize(t Target) (int, error) {

@@ -165,6 +165,7 @@ type Summary struct {
 	Push                 Percentiles      `json:"push_latency"`
 	Pull                 Percentiles      `json:"pull_latency"`
 	FailedOps            int              `json:"failed_ops"`
+	RetriedOps           int              `json:"retried_ops"`         // ops that hit a stale map or an unreachable server and were re-sent
 	WireBytesSent        int64            `json:"wire_bytes_sent"`     // all worker connections, exact
 	WireBytesReceived    int64            `json:"wire_bytes_received"` // all worker connections, exact
 	PayloadBytesOut      int64            `json:"payload_bytes_out"`
@@ -174,6 +175,8 @@ type Summary struct {
 	MaxStaleness         int              `json:"max_staleness"`
 	MeanStaleness        float64          `json:"mean_staleness"`
 	OracleMaxRelError    *float64         `json:"oracle_max_rel_error,omitempty"` // dense full-range target_diff runs only
+	FixedExact           *bool            `json:"fixed_exact,omitempty"`          // gradient "fixed": final model bit-identical to the offline replay
+	FixedMaxAbsDiff      *float64         `json:"fixed_max_abs_diff,omitempty"`   // and the largest difference from it
 	Recovery             []RecoveryRecord `json:"recovery"`
 	WorkerErrors         []string         `json:"worker_errors"`
 	ClockCount           *int             `json:"clock_count"`       // final logical per-range clocks (null if unavailable)
@@ -222,6 +225,9 @@ func (m *Metrics) Summarise(s *Summary, startNs, endNs int64) {
 		if o.Status != "OK" {
 			s.FailedOps++
 			continue
+		}
+		if o.Retries > 0 {
+			s.RetriedOps++
 		}
 		s.PayloadBytesOut += o.BytesOut
 		s.PayloadBytesIn += o.BytesIn

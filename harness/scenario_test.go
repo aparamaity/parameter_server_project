@@ -31,7 +31,9 @@ func secondsAt(s float64) Trigger { return Trigger{TimeS: &s} }
 
 type fakeControl struct{ killed []int }
 
-func (f *fakeControl) KillServer(i int) error { f.killed = append(f.killed, i); return nil }
+func (f *fakeControl) KillServer(i int) error   { f.killed = append(f.killed, i); return nil }
+func (f *fakeControl) AddServer() (int, error)  { return 0, nil }
+func (f *fakeControl) RemoveServer(i int) error { return nil }
 
 func TestKillWorkerAndAddWorker(t *testing.T) {
 	cfg := baseConfig(t)
@@ -107,7 +109,7 @@ func TestKillServerUnsupportedAndUnfiredEvents(t *testing.T) {
 	cfg.Workers.Iterations = 5
 	cfg.Scenario = []EventConfig{
 		{At: secondsAt(0), Action: "kill_server", Target: 0},
-		{At: secondsAt(0), Action: "add_server"},
+		{At: secondsAt(0), Action: "partition"},
 		{At: iterAt(1000), Action: "kill_worker", Target: 0},
 	}
 	ctl := &fakeControl{}
@@ -121,7 +123,7 @@ func TestKillServerUnsupportedAndUnfiredEvents(t *testing.T) {
 	for _, r := range readCSV(t, cfg.Output.Dir, "events.csv")[1:] {
 		out[r[1]] = r[3]
 	}
-	if out["kill_server"] != "ok" || !strings.HasPrefix(out["add_server"], "unsupported") ||
+	if out["kill_server"] != "ok" || !strings.HasPrefix(out["partition"], "unsupported") ||
 		!strings.HasPrefix(out["kill_worker"], "not fired") {
 		t.Fatalf("event outcomes: %v", out)
 	}

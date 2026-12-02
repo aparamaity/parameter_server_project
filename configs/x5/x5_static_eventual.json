@@ -1,0 +1,49 @@
+{
+  "experiment": "x5_static_eventual",
+  "seed": 51,
+  "cluster": {
+    "servers": 2,
+    "replication": 0
+  },
+  "consistency": {
+    "mode": "eventual"
+  },
+  "model": {
+    "num_keys": 100000,
+    "value_width": 1,
+    "init": "zeros",
+    "learning_rate": 0.0078125,
+    "target": {
+      "dist": "normal",
+      "mean": 0.0,
+      "std": 1.0
+    }
+  },
+  "workers": {
+    "count": 8,
+    "iterations": 2000,
+    "compute_ms": {
+      "dist": "const",
+      "mean": 2
+    },
+    "stragglers": {
+      "fraction": 0.0,
+      "slowdown": 1
+    }
+  },
+  "access": {
+    "mode": "sparse",
+    "keys_per_iter": 200,
+    "zipf_s": 1.1,
+    "scatter": true
+  },
+  "gradient": {
+    "type": "fixed",
+    "noise_std": 0.0
+  },
+  "scenario": [],
+  "output": {
+    "dir": "results/x5/x5_static_eventual",
+    "observer_every_ms": 100
+  }
+}
